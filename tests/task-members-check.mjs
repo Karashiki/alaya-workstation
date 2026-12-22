@@ -9,7 +9,8 @@ import {createServer} from '../server.mjs';
 const {chromium}=createRequire(import.meta.url)(process.env.ALAYA_PLAYWRIGHT_PATH || 'playwright');
 const temp=await realpath(tmpdir());
 const dataDir=await mkdtemp(join(temp,'alaya-members-'));
-const gate=Promise.withResolvers(),pmGate=Promise.withResolvers();
+let gate=Promise.withResolvers();
+const pmGate=Promise.withResolvers();
 const app=createServer({dataDir,availability:()=>({codex:true}),agent:async({outputSchema})=>{
   if(outputSchema?.properties.action) {
     await pmGate.promise;
@@ -174,7 +175,9 @@ try {
   pmGate.resolve();
   await panel.locator('.member-activity').waitFor({state:'hidden'});
   await signal.getByText('等你回复').waitFor();
-  assert.equal(await dot.count(),0);
+  assert.equal(await dot.count(),1);
+  assert.equal(await page.locator('.tree-task .review-dot').count(),1);
+  assert.equal(await page.locator('.tree-folder .review-dot').count(),2);
   assert.equal(await edit.inputValue(),'正在输入的名称');
   await page.locator('[data-action=rt-cancel-rename]').click();
   assert.equal((await title.innerText()).trim(),name);
@@ -185,14 +188,19 @@ try {
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await panel.getByLabel('移除策划').click();
   await panel.getByLabel('移除美术').click();
-  await signal.getByText('已暂停').waitFor();
+  await signal.getByText('已暂停',{exact:true}).waitFor();
+  assert.equal(await dot.count(),0);
   await signal.locator('[data-action=rt-members]').click();
   await choices.filter({hasText:'美术'}).click();
   await submit.click();
   await dialog.waitFor({state:'hidden'});
   await panel.getByLabel('移除美术').waitFor();
+  gate=Promise.withResolvers();
   await page.fill('#room-text','准备验收');
   await page.click('.room-composer [type=submit]');
+  await panel.locator('.member-activity').first().waitFor();
+  assert.equal(await page.locator('.review-dot').count(),0);
+  gate.resolve();
   await signal.getByText('等你验收').waitFor();
   await dot.waitFor();
   await page.locator('[data-action=room-accept]').click();

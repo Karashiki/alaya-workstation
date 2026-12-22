@@ -108,21 +108,22 @@ function form(type,body,label,extra='') {
 }
 // Collect only task-list items in this project, even on other tabs. Avoid
 // walking chat history or counting a converted desk task a second time.
-function reviewKeys() {
+function pendingTaskKeys() {
   const keys=new Set();
   for(const m of projectRows('meetings')) {
-    if(m.status==='review') keys.add(m.treeKey||m.id);
+    const needsReply=m.status==='clarify' && (m.mode!=='collaboration' || roomMonitor(m).action==='rt-reply');
+    if(m.status==='review' || needsReply) keys.add(m.treeKey||m.id);
   }
   for(const t of projectRows('tasks')) {
     if(t.status==='review' && t.workflow==='direct' && !t.meetingId && !t.convertedRoomId) keys.add('desk-'+t.id);
   }
   return keys;
 }
-const reviewDot='<span class="review-dot" role="img" aria-label="有待验收任务" title="有待验收任务"></span>';
+const pendingTaskDot='<span class="review-dot" role="img" aria-label="有待回复或待验收任务" title="有待回复或待验收任务"></span>';
 function nav() {
   if(!projectId) { $('#nav').innerHTML=''; return; }
-  const pending=reviewKeys().size>0;
-  $('#nav').innerHTML=Object.entries(tabs).filter(([key])=>key!=='tasks').map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}${key==='meetings' && pending?reviewDot:''}</button>`).join('');
+  const pending=pendingTaskKeys().size>0;
+  $('#nav').innerHTML=Object.entries(tabs).filter(([key])=>key!=='tasks').map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}${key==='meetings' && pending?pendingTaskDot:''}</button>`).join('');
 }
 function assignDefaults() {
   if(!list('projects').length) {

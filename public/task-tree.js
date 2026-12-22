@@ -31,8 +31,8 @@ const taskTree=(()=>{
     const editable=canEdit(), saved=new Map(model().nodes.map(n=>[n.key,n]));
     const active=[],archive=[];
     // Propagate before rendering so a folded branch still signals its children.
-    const marked=reviewKeys();
-    const dot=key=>marked.has(key)?reviewDot:'';
+    const marked=pendingTaskKeys();
+    const dot=key=>marked.has(key)?pendingTaskDot:'';
     for(const t of tasks){
       const key=keyOf(t),slot=saved.get(key);
       const inArchive=archived(t);
