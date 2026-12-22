@@ -1,5 +1,13 @@
 # Alaya 工作站版本记录
 
+## 0.2.2
+
+- 新建项目经理、添加员工和设置员工模型时，可以分别选择供应商、CLI 或 API、模型。保留原有 Codex、Antigravity 和 DeepSeek 员工配置，增加 Gemini Helium。
+- 支持 OpenAI、Google Gemini、DeepSeek、通义千问、Kimi、智谱 GLM、MiniMax、Grok、字节豆包、腾讯混元，以及 OpenRouter、Ollama、LM Studio、自定义兼容服务。不提供 Claude 接入。
+- API 可按员工保存连接、查询模型目录和填写模型 ID。切换供应商或接入方式会清除原 API 连接与密钥，并重置原生会话。聊天记录和已交付文件保留。
+- 新增编程 CLI 默认在临时目录中处理文字。允许操作工程后，正式任务可使用个人或共享工作区，实际工具权限由本机 CLI 控制。Ark CLI、Ollama 和 LM Studio 使用文本推理。各设备须分别配置凭据和工程权限。
+- 含新增驱动或 Gemini Helium 员工的项目需要 0.2.2 或更高版本接管。请先升级参与交接的工作站。
+
 ## 0.2.1
 
 - 官方更新源 `Karashiki/alaya-workstation` 已公开。新安装预填官方源，查询版本和下载更新无需登录 GitHub。升级保留已有更新源和自动检查偏好。

@@ -132,7 +132,7 @@ export function createProjectSync(store,dataDir,settings={}) {
     const c=b.config,old=record(b);
     if(old) assertControl(old);
     const data={projectId:c.projectId,repo:c.repo,repositoryId:c.repositoryId,
-      ...old,...fields,...(files?syncMetadata():{}),schema:HANDOFF_SCHEMA,seq:(old?.seq||0)+1};
+      ...old,...fields,...(files?c.candidate.metadata:{}),schema:HANDOFF_SCHEMA,seq:(old?.seq||0)+1};
     if(data.owner?.id===deviceId) Object.assign(data,{owner:who(b),activity:activity(b),lastSeen:now(),allowRemote:c.allowRemote});
     try {
       const next=await b.git.publish(key(b),c.last,data,files);
@@ -153,14 +153,14 @@ export function createProjectSync(store,dataDir,settings={}) {
     b.locked=true;
     try {
       await scratch(async dir=>{
-        const {digest}=await exportProject(store,c.projectId,dir);
+        const {digest,metadata}=await exportProject(store,c.projectId,dir);
         if(d) await confirmRevision(b,base);
         const snapshot=await b.git.stage(dir,d?.snapshot,digest);
         check(!closing,'工作站正在关闭');
         check(await localFingerprint(store,c.projectId)===digest,'生成快照时项目已被修改，请停止外部编辑后重试');
         // Do not consider unacknowledged edits saved. If the push response is
         // lost, the next authenticated read confirms this exact snapshot.
-        c.candidate={digest,version:(d?.version||0)+1,metadata:syncMetadata()};
+        c.candidate={digest,version:(d?.version||0)+1,metadata};
         persist();
         await publish(b,{name:store.get('projects',c.projectId).name,version:(d?.version||0)+1,snapshot,
           owner:release?null:who(b),lease:d?.lease||randomUUID(),releasedFor:release?d.request?.id:null,

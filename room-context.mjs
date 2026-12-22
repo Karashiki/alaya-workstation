@@ -1,4 +1,5 @@
 import { passiveText, skill } from './prompt-text.mjs';
+import { workspaceEnabled } from './providers.mjs';
 import { batchIndex, lookupPage, parseLookupQuery } from './host-lookup.mjs';
 import { extraHostCatalog } from './host-catalog.mjs';
 export { passiveText };
@@ -13,7 +14,7 @@ function excerpt(text,limit) {
 }
 
 export function staffList(roster) {
-  return passiveText(JSON.stringify(roster.map(({id,name,role,engine})=>({id,name,role,engine}))));
+  return passiveText(JSON.stringify(roster.map(w=>({id:w.id,name:w.name,role:w.role,engine:w.engine,workspace:workspaceEnabled(w)}))));
 }
 
 const relevant=e=>!e.informational && !e.superseded;
@@ -254,7 +255,7 @@ export function coordinationInput(room,roster,host,records,queries=[],{allowLook
     '目标明确时 dispatch，只派输入已齐的工作，可并行。只要求讨论时请员工发表意见并汇总结论。要求先确认方案时用 ask 等待；只要求最终验收时自行推进中间步骤。不要替员工制作或虚报进度。',
     '按时间顺序核对追加要求，同一事项以最新要求为准。已按新要求调整的分工不要重复派发，已取消的工作不要恢复。保留无关成果，依赖旧版的审阅须核对新版本。未处理的要求先安排或澄清，再提交验收。',
     room.transfers?.length?'transfers 是负责人已经生效的转交记录。被转交的分工及其后续修订由接替员工 to 负责，除非负责人再次指定，不能派回 from。指定审核以最新 reviewerIds 为准。':'',
-    'work 制作或讨论，art 由 Codex 绘图，review 审阅实际版本。看图须用 Codex，文件和代码可用 Codex 或 Gemini，DeepSeek 可作文本策划或审阅。用实际 workerId、artifactIds，交接必要文件和上游文字。需视觉复核时，让制作方按要求一并交付各尺寸、状态的同版证据和复现方法，交审阅人独立核对。',
+    'work 制作或讨论，art 由 Codex 绘图，review 审阅实际版本。看图须用 Codex，文件和工程编辑交给 workspace 为 true 的员工，其他工位处理文字。用实际 workerId、artifactIds，交接必要文件和上游文字。需视觉复核时，让制作方按要求一并交付各尺寸、状态的同版证据和复现方法，交审阅人独立核对。',
     'reviewerIds 只列指定审核最终成品的员工，中间审核直接派 review。驳回时把原稿 ID 和意见交原作者修订，新稿交原审阅人。环境阻塞 blocked 时说明缺项并 ask，不重复相同测试。所有实际审核通过才 deliver，文件只列最终版本，交负责人验收。',
     handoffLimit+'同名文件须核对版本 ID，不自动替换。stopped 仅记录已取消的分工，除非负责人重新要求，不再派发。',
     candidates?'标记“上次送审或提交”的文件仅供定位，不能据此认定通过或恢复已取消的任务。审核以本轮 reviewResults 为准。':'',
@@ -276,7 +277,7 @@ export function workerPrompt(room,worker,kind,instruction,inputs,{visualReview=f
   const hints=kind==='room-review' ?
     '核对用户要求、上游发言和实际交接版本，图片须直接看附图。复用同版证据，先用最小对照验证测试环境。返回 JSON {"verdict":"pass|revise|blocked","note":"依据及具体修改意见或缺项"}。不得代为修订，未验证不可 pass。产品有问题用 revise；仅环境阻塞用 blocked，列证据及未验项，停止在同环境重复尝试。' :
     kind==='art' ? '根据交接与需求使用内置图像生成工具绘制并交付本轮新图。' :
-    '完成分配的工作并简明汇报。若要求文件且在 Codex 或 Gemini 工位，把可交付文件保存到当前工作目录，简述内容和文件名。';
+    '完成分配的工作并简明汇报。若要求文件且工位有工程权限，把可交付文件保存到当前工作目录，简述内容和文件名。';
   // A skill named in an earlier brief can reappear in the PM's next assignment
   // as a citation of the tool used upstream. Only forward a fresh request.
   const entries=room.entries.filter(relevant);

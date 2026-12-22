@@ -87,15 +87,14 @@ const peopleUI = (() => {
   function workerFields(pm) {
     const engine=pm?'deepseek':'codex';
     const t=pm?list('templates')[0]:list('templates').find(t=>t.builtin && /游戏程序/.test(t.name));
-    return `<div class="model-row">
+    return `<div class="people-stack worker-details">
         ${field(pm?'项目经理姓名':'员工姓名',`<input name="${pm?'pmName':'name'}" required maxlength="60" placeholder="输入姓名">`)}
-        ${field('智能体',`<select name="engine">${options(engines,engine)}</select>`)}
+        ${profileEditor(t && {...t,templateId:t.id},!pm)}
       </div>
-      ${profileEditor(t && {...t,templateId:t.id},!pm)}
       ${modelFields(engine)}`;
   }
   function workerValues(f,pm=false) {
-    return {name:read(f,pm?'pmName':'name'),engine:read(f,'engine'),...profileValues(f),...workerSettings(f)};
+    return {name:read(f,pm?'pmName':'name'),...profileValues(f),...workerSettings(f)};
   }
   function editProfile(id) {
     const w=person(id);
@@ -155,7 +154,7 @@ const peopleUI = (() => {
   function workspaceChoice(p) {
     const supported=data.capabilities?.sharedWorkspace===true;
     const hint=supported
-      ? '新派的正式任务会在 <code>Shared/Workspace</code> 中依次执行。Codex 和 Gemini 可修改已有工程，DeepSeek 的文字交付由工作站代存。执行时请勿同时手动编辑。日常沟通和 PM 协调仍使用个人工位。'
+      ? '新派的正式任务会在 <code>Shared/Workspace</code> 中依次执行。允许操作工程的 CLI 员工可修改文件，其他员工的文字交付由工作站代存。执行时请勿同时手动编辑。日常沟通和 PM 协调仍使用个人工位。'
       : '当前服务尚不支持此设置。请等运行中的任务结束后重启工作站。';
     return `<fieldset><legend>任务目录</legend>
       <label class="choice"><input type="checkbox" name="sharedWorkspace" aria-describedby="shared-workspace-hint"${p?.settings?.sharedWorkspace===true?' checked':''}${supported?'':' disabled'}>正式任务使用共享工作区</label>
@@ -195,7 +194,7 @@ const peopleUI = (() => {
   }
   function pmOptions(current,all) {
     return all.map(w=>`<option value="${e(w.id)}"${w.id===current?' selected':driverReady(w)?'':' disabled'}>
-      ${e(employeeLabel(w))} · ${e(engineName(w.engine))}${driverReady(w)?'':'（未就绪）'}</option>`).join('');
+      ${e(employeeLabel(w))} · ${e(workerDriver(w))}${driverReady(w)?'':'（未就绪）'}</option>`).join('');
   }
   function handover() {
     const count=projectRows('tasks').filter(t=>t.mode==='managed' && !['completed','cancelled'].includes(t.status)).length;

@@ -9,17 +9,23 @@ import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
-import {archiveName,signingMessage} from '../update-source.mjs';
-import {VERSION as current} from '../version.mjs';
+import {archiveName,signingMessage,verifyAsset} from '../update-source.mjs';
+import {VERSION,compareVersions} from '../version.mjs';
 import {lead} from './team.mjs';
 
 const serve=process.argv[2]==='serve';
+// Set ALAYA_TEST_UPGRADE_FROM to exercise two signed release archives
+// directly. No credentials or running installations are used by this test.
+const signed=!!process.env.ALAYA_TEST_UPGRADE_FROM;
+const current=process.env.ALAYA_TEST_UPGRADE_FROM || VERSION;
+if(signed) assert.ok(compareVersions(current,VERSION)<0);
 const base=serve?process.argv[3]:realpathSync.native(mkdtempSync(join(tmpdir(),'alaya-e2e-')));
 const root=join(base,'Alaya'),dir=join(root,'.studio'),src=join(base,'src');
-const [major,minor,patch]=current.split(/[-+]/,1)[0].split('.');
+const [major,minor,patch]=VERSION.split(/[-+]/,1)[0].split('.');
 const bump=n=>[major,minor,Number(patch)+n].join('.');
-const next=bump(1),incomplete=bump(2),tagOnly=bump(3),repo='test/program';
-const zip=archiveName(next),asset=join(src,'dist',zip);
+const next=signed?VERSION:bump(1),incomplete=bump(signed?1:2),tagOnly=bump(signed?2:3),repo='test/program';
+const dist=join(signed?dirname(import.meta.dirname):src,'dist');
+const zip=archiveName(next),asset=join(dist,zip);
 const readJSON=file=>JSON.parse(readFileSync(file,'utf8'));
 
 if(serve) {
@@ -50,20 +56,27 @@ if(serve) {
   let browser,page,child;
   const errors=[];
   try {
-    for(const path of [...readdirSync(project).filter(f=>f.endsWith('.mjs')),'public','release','start.cmd','stop.bat','package.json'])
-      cpSync(join(project,path),join(src,path),{recursive:true});
-    const {publicKey,privateKey}=generateKeyPairSync('ed25519');
-    const pem=publicKey.export({type:'spki',format:'pem'});
-    writeFileSync(join(src,'update-key.mjs'),'export const PUBLISHER_KEY='+JSON.stringify(pem));
-    const build=(version,...args)=>{
-      const pkg=join(src,'package.json');
-      writeFileSync(pkg,JSON.stringify({...readJSON(pkg),version}));
-      execFileSync(process.execPath,[join(src,'release','build-update.mjs'),...args],{cwd:src,windowsHide:true});
-    };
-    build(current,'--fresh');
-    execFileSync('tar.exe',['-xf',join(src,'dist',archiveName(current,true)),'-C',base],{windowsHide:true});
-    build(next);
-    writeFileSync(asset+'.sig',sign(null,signingMessage(zip,readFileSync(asset)),privateKey).toString('base64')+'\n');
+    if(signed) {
+      for(const name of [archiveName(current,true),zip]) {
+        verifyAsset(name,readFileSync(join(dist,name)),readFileSync(join(dist,name+'.sig')));
+      }
+      execFileSync('tar.exe',['-xf',join(dist,archiveName(current,true)),'-C',base],{windowsHide:true});
+    } else {
+      for(const path of [...readdirSync(project).filter(f=>f.endsWith('.mjs')),'public','release','start.cmd','stop.bat','package.json'])
+        cpSync(join(project,path),join(src,path),{recursive:true});
+      const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+      const pem=publicKey.export({type:'spki',format:'pem'});
+      writeFileSync(join(src,'update-key.mjs'),'export const PUBLISHER_KEY='+JSON.stringify(pem));
+      const build=(version,...args)=>{
+        const pkg=join(src,'package.json');
+        writeFileSync(pkg,JSON.stringify({...readJSON(pkg),version}));
+        execFileSync(process.execPath,[join(src,'release','build-update.mjs'),...args],{cwd:src,windowsHide:true});
+      };
+      build(current,'--fresh');
+      execFileSync('tar.exe',['-xf',join(src,'dist',archiveName(current,true)),'-C',base],{windowsHide:true});
+      build(next);
+      writeFileSync(asset+'.sig',sign(null,signingMessage(zip,readFileSync(asset)),privateKey).toString('base64')+'\n');
+    }
     const env={...process.env,ALAYA_DATA_DIR:dir};
     child=spawn(process.execPath,[import.meta.filename,'serve',base],{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','inherit']});
     const origin=await new Promise((done,fail)=>{
@@ -139,6 +152,7 @@ if(serve) {
     assert.equal(await page.locator('[data-form=update-install]').getAttribute('data-id'),next);
     await submit('install');
     await wait(next);
+    if(signed) assert.equal((await api('state')).providers.length,14);
     await api('action',{action:'project.create',name:'保留这个项目',pm:lead});
     await click('open');
     await click('rollback');

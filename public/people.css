@@ -59,14 +59,13 @@ dialog:has(.people) .dialog-heading { position:sticky; top:0; z-index:2; backgro
   dialog:has(.people .people-step:not([hidden]) [data-profile], .people [data-form=worker]) {
     width:min(886px,calc(100vw - 40px));
   }
-  .people :is(.people-step:not([hidden]), [data-form=worker]):has(> [data-profile]) {
+  .people :is(.people-step:not([hidden]), [data-form=worker]):has(> .worker-details) {
     grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:22px; align-items:start;
   }
-  .people :is(.people-step,[data-form=worker]) > :not([data-profile],.model-fields) { grid-column:1/-1; }
-  .people :is(.people-step,[data-form=worker]) > .model-row { gap:22px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .people :is(.people-step,[data-form=worker]) > :not(.worker-details,.model-fields) { grid-column:1/-1; }
   .people [data-profile] [name=role] { min-height:96px; }
   .people .model-fields .model-row { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .people .model-fields > .model-row { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  .people .model-fields > .model-row, .people .driver-fields > .model-row { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
   .people [data-form=worker-profile] .people-actions .people-stack { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .people [data-form=worker-profile] .people-actions .people-stack > small { align-self:center; }
 }

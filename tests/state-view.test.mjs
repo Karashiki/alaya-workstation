@@ -93,6 +93,9 @@ test('活动轮询跳过未变表的读取和传输，会议审阅人限制及�
   assert.match(next.data.workers[0].dismissBlockedReason,/指定审阅人/);
   assert.ok(!rows.mock.calls.some(call=>[...collections,'runs'].includes(call.arguments[0])));
   assert.ok(next.bytes<first.bytes/5);
+  assert.ok(first.data.providers.length && first.data.modelCatalog.codex);
+  assert.ok(next.data.reuseCatalog);
+  assert.ok(!('modelCatalog' in next.data) && !('providers' in next.data));
   store.patch('meetings',room.id,{status:'completed'});
   const finished=await read(next);
   assert.equal(finished.data.workers[0].dismissBlockedReason,'');
@@ -102,6 +105,7 @@ test('活动轮询跳过未变表的读取和传输，会议审阅人限制及�
   const drivers=await read(finished);
   assert.equal(drivers.status,200);
   assert.equal(drivers.data.availability.codex,false);
+  assert.ok(drivers.data.providers.length && drivers.data.modelCatalog.codex);
   assert.deepEqual(drivers.data.reused,collections);
 });
 

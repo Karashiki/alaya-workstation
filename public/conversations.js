@@ -240,8 +240,8 @@ const conversations = (() => {
       (collaboration.length?`<optgroup label="授权 PM 协助">${collaboration.map(t=>option('collaborate:'+t.id,'协助 · '+short(t.title,34))).join('')}</optgroup>`:'')+
       (stale?option(route,'任务已变更，请重新选择'):'');
     const topic=byTask.get(w.focusId);
-    const workspaceHint=w.engine==='deepseek'
-      ? '正式任务的文字交付由工作站代存到 <code>Shared/Workspace</code>，DeepSeek 无法直接操作文件。'
+    const workspaceHint=!canEditProject(w)
+      ? '正式任务的文字交付由工作站代存到 <code>Shared/Workspace</code>。'
       : '正式任务在 <code>Shared/Workspace</code> 中依次执行。日常沟通使用个人工位。';
     const hintLine=stale?'目标任务状态已改变，请重新选择。':
       hint.mode==='collaborate'?'PM 负责协调，原员工仍负责交付':hint.taskId?'将补充当前所选任务':
@@ -283,7 +283,7 @@ const conversations = (() => {
       ${active?runControls(active,ctx):''}${runActivity(active)}</div>`:'';
     return `<header class="chat-head cv-head"><div>
       <h2>${e(w.name)}${pm?' <span class="badge active">PM</span>':''}</h2>
-      <small>${e(w.templateName && w.templateName!=='自定义岗位'?w.templateName:short(w.role,30))} · ${e(engineName(w.engine))}</small>
+      <small>${e(w.templateName && w.templateName!=='自定义岗位'?w.templateName:short(w.role,30))} · ${e(workerDriver(w))}</small>
       </div><div class="actions">
       ${btn('history','聊天记录',w.id)}
       ${w.dismissedAt?badge('已离职'):btn('queue','任务队列'+(n?' '+n:''),w.id)}

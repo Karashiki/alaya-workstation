@@ -53,6 +53,7 @@ try {
   await field('sharedWorkspace').check();
   await submit();
   assert.equal(await field('pmName').inputValue(),'林青');
+  await field('provider').selectOption('openai');
   await field('engine').selectOption('codex');
   await ok();
   const pm=state().workers[0];
@@ -184,6 +185,7 @@ try {
   await field('templateId').selectOption(role.id);
   assert.equal(await field('experienceIds').count(),2);
   assert.equal(await dialog.locator('[name=experienceIds]:checked').count(),0);
+  await field('provider').selectOption('google');
   await field('engine').selectOption('gemini');
   await shot('people-mobile');
   await ok();

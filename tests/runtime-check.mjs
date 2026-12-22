@@ -72,6 +72,7 @@ try {
   await name.fill('执行设置演练');
   await submit.click();
   await field('pmName').fill('主持人');
+  await field('provider').selectOption('google');
   await engine.selectOption('gemini');
   assert.ok(await dialog.getByRole('switch',{name:'终端沙箱',exact:true}).isChecked());
   await sandbox.press('Space');
@@ -94,10 +95,12 @@ try {
 
   await click('worker-new');
   await name.fill('验证员');
+  await field('provider').selectOption('deepseek');
   await engine.selectOption('deepseek');
   assert.equal(await sandbox.count(),0);
   assert.equal(await budget.count(),0);
   assert.equal(await mode.count(),0);
+  await field('provider').selectOption('google');
   await engine.selectOption('gemini');
   assert.ok(await sandbox.isChecked());
   await mode.selectOption('strict');

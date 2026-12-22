@@ -1,3 +1,4 @@
+import { allowedModel, engines, getEngine, nativeSession } from './providers.mjs'
 import { spawnSync } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -7,6 +8,7 @@ const effortLabels = { none: '关闭推理', minimal: '最低', low: '低', medi
 const defaultEffort = { id: '', label: '跟随默认' }
 const effortOptions = ids => [defaultEffort, ...[...new Set(ids)].map(id => ({ id, label: effortLabels[id] || id }))]
 const geminiModels = [
+  { id: 'gemini-helium', label: 'Gemini Helium', efforts: effortOptions(['low', 'medium', 'high', 'xhigh']) },
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: effortOptions(['low', 'medium', 'high', 'xhigh']) },
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: effortOptions(['low', 'medium', 'high']) },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', efforts: effortOptions(['low', 'medium', 'high', 'xhigh']) }
@@ -26,7 +28,8 @@ export function antigravityBinary() {
 }
 
 export function defaultGeminiModel() {
-  return process.env.AGY_MODEL?.trim() || 'gemini-4-neon-high'
+  const id = process.env.AGY_MODEL?.trim()
+  return allowedModel(id) && id.startsWith('gemini-') ? id : 'gemini-4-neon-high'
 }
 
 // agy rejects a slug with an embedded effort when --effort selects another level.
@@ -39,7 +42,7 @@ export function codexEnvironment(parent = process.env) {
   for (const name of Object.keys(environment)) {
     // A standalone app-server has no registration in its parent's desktop
     // runtime. Keep the CLI's own sandbox policy, permissions and user config.
-    if (/^DEEPSEEK_|^CODEX_(WINDOWS_REGISTERED_CORE|INTERNAL_ORIGINATOR_OVERRIDE|THREAD_ID|SESSION_ID|TOOL_CALL_ID|APP_TOOLS_PIPE_PATH|MCP_PARENT_PID|MCP_PARENT_BINDING)$/i.test(name)) {
+    if (/^(?:OPENAI|GEMINI|DEEPSEEK|QWEN|DASHSCOPE|KIMI|MOONSHOT|GLM|ZHIPU|MINIMAX|GROK|XAI|DOUBAO|ARK|HUNYUAN|OPENROUTER|LMSTUDIO|OLLAMA|CUSTOM)_API_KEY$|^DEEPSEEK_|^CODEX_(WINDOWS_REGISTERED_CORE|INTERNAL_ORIGINATOR_OVERRIDE|THREAD_ID|SESSION_ID|TOOL_CALL_ID|APP_TOOLS_PIPE_PATH|MCP_PARENT_PID|MCP_PARENT_BINDING)$/i.test(name)) {
       delete environment[name]
     }
   }
@@ -47,13 +50,13 @@ export function codexEnvironment(parent = process.env) {
 }
 
 export function defaultDeepSeekModel() {
-  return process.env.DEEPSEEK_MODEL || 'deepseek-flash'
+  return getEngine('deepseek').defaultModel
 }
 
 function parseCodexModels(catalog) {
   if (!Array.isArray(catalog?.models)) return []
   return catalog.models
-    .filter(m => m?.visibility === 'list' && typeof m.slug === 'string' && m.slug)
+    .filter(m => m?.visibility === 'list' && allowedModel(m.slug) && !/claude|anthropic/i.test(m.display_name || ''))
     .map(m => ({
       id: m.slug,
       label: m.display_name || m.slug,
@@ -91,7 +94,15 @@ export function modelCatalog() {
   const selected = defaultDeepSeekModel()
   const efforts = effortOptions(['none', 'low', 'high', 'max'])
   const knownDefault = deepSeekModels.some(m => m.id === selected) || ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(selected)
+  const extra = {}
+  for (const entry of engines()) {
+    if (nativeSession(entry.engine) || entry.engine === 'deepseek') continue
+    const models = entry.models.map(id => ({id,label:id,efforts:[defaultEffort]}))
+    const label = entry.defaultModel ? '默认（'+entry.defaultModel+'）' : '请填写模型 ID'
+    extra[entry.engine] = [{id:'',label,efforts:[defaultEffort]}, ...models]
+  }
   return {
+    ...extra,
     codex: codexModels(),
     gemini: [{ id: '', label: '工作站默认（' + gemini + '）', efforts: family?.efforts || [defaultEffort] }, ...geminiModels],
     deepseek: [{ id: '', label: '工作站默认（' + selected + '）', efforts: knownDefault ? efforts : [defaultEffort] },
@@ -100,7 +111,16 @@ export function modelCatalog() {
 }
 
 export function normalizeModelSettings(engine, { model = '', reasoningEffort = '' } = {}) {
-  if (!['codex', 'gemini', 'deepseek'].includes(engine)) throw new Error('请选择 Codex、Gemini 或 DeepSeek')
+  const driver = getEngine(engine)
+  if (!driver) throw new Error('请选择支持的供应商与接入方式')
+  if (!nativeSession(engine) && engine !== 'deepseek') {
+    const id = model === '' ? driver.defaultModel : model
+    if (!allowedModel(id)) throw new Error('请填写有效且受支持的模型 ID')
+    if ((engine === 'custom-cli' || engine === 'openrouter-cli') && !/^[\w.-]+\/.+/.test(id)) throw new Error('请使用供应商/模型格式，例如 openai/gpt-6.2-sol')
+    if (reasoningEffort !== '') throw new Error('此模型不支持所选推理强度')
+    return {model, reasoningEffort}
+  }
+  if (engine === 'deepseek' && !model && !allowedModel(defaultDeepSeekModel())) throw new Error('默认模型不可用，请重新选择')
   const selected = modelCatalog()[engine].find(item => item.id === model)
   if (!selected) throw new Error('当前引擎没有这个模型，请重新选择')
   if (!selected.efforts.some(item => item.id === reasoningEffort)) throw new Error('此模型不支持所选推理强度')

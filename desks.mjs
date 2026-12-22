@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { workspaceEnabled } from './providers.mjs';
 
 const now=()=>new Date().toISOString();
 const updateWords=/改成|换成|追加|补充|调整|再加|也要|还要|再做|改一下|继续|刚才|之前|上次|昨天|前天|上周|那个|这个|再把|增加|加上|返工|改为|保留|颜色|背景|撤掉|重新|修正/;
@@ -218,7 +219,7 @@ export function createDesks({store,add,patch,row,invalid,line,active,employed,wo
         const worker=workerIn(t.projectId,t.ownerId);
         const updated=revise(t,fields);
         const notes=room.entries.filter(e=>e.role==='worker' && !e.superseded).slice(-5).map(e=>e.text.slice(0,1600)).join('\n');
-        const inputs=room.resultArtifactIds.filter(id=>worker.engine!=='deepseek'||['text','html'].includes(row('artifacts',id).kind));
+        const inputs=room.resultArtifactIds.filter(id=>workspaceEnabled(worker)||['text','html'].includes(row('artifacts',id).kind));
         resumeOwner(updated,worker,'协助已返回，请继续自己的原任务，整合下列协作成果：\n'+content+'\n'+notes,inputs,true);
       }
     }

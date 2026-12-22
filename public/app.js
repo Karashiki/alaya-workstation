@@ -15,8 +15,12 @@ const activeRun = r => r && ['queued','running','waiting','waiting_approval'].in
 const failedRun = r => r && !r.superseded && ['interrupted','cancelled','failed'].includes(r.status);
 const runStatus = r => r.superseded ? (['running','waiting'].includes(r.status)?'stopping':'replaced') : r.status;
 const fileName = a => a.name.split('/').pop() || a.name;
-const engines = {codex:'Codex CLI',gemini:'Gemini（Antigravity CLI）',deepseek:'DeepSeek API'};
-const engineName = value => engines[value] || value || '未设置';
+const providerFor = engine => engine && list('providers').find(p=>p.cli?.engine===engine || p.api?.engine===engine);
+const channelFor = engine => providerFor(engine)?.api?.engine===engine?'api':'cli';
+const driverFor = engine => providerFor(engine)?.[channelFor(engine)];
+const engineName = engine => driverFor(engine)?.label || engine || '未设置';
+const workerDriver = w => w.deepseek?.providerName ? w.deepseek.providerName+' API' : engineName(w.engine);
+const canEditProject = w => ['codex','gemini'].includes(w?.engine) || !!(w?.cliWorkspace && driverFor(w.engine)?.workspace);
 const driverReady = w => w?.deepseek?.configured ?? !!data.availability?.[w?.engine];
 const timestampFormat=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const timeOf = value => {
@@ -68,7 +72,7 @@ const selected = (key,id) => projectRows(key).find(item => item.id === id);
 const sortRecent = rows => [...rows].sort((a,b)=>String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 const runFor = id => byId('runs',id);
 const forTask = (key,id) => projectRows(key).filter(r=>r.taskId===id);
-const getWorkerOptions = (chosen='',source=workers()) => source.map(w=>`<option value="${e(w.id)}" ${w.id===chosen?'selected':''}>${e(employeeLabel(w))} · ${e(engineName(w.engine))}</option>`).join('');
+const getWorkerOptions = (chosen='',source=workers()) => source.map(w=>`<option value="${e(w.id)}" ${w.id===chosen?'selected':''}>${e(employeeLabel(w))} · ${e(workerDriver(w))}</option>`).join('');
 function say(message,error=false) {
   clearTimeout(noticeTimer);
   $('#notice').textContent = message;
@@ -211,6 +215,15 @@ async function refresh(force=false) {
       }
       next[key]=data[key];
     }
+    if(next.reuseCatalog) {
+      if(!data.modelCatalog || !data.providers) {
+        collectionsTag=stateTag='';
+        throw new Error('正在重新获取模型列表');
+      }
+      next.modelCatalog=data.modelCatalog;
+      next.providers=data.providers;
+      delete next.reuseCatalog;
+    }
     delete next.reused;
     collectionsTag=res.headers.get('X-Alaya-Collections') || '';
     stateTag=res.headers.get('ETag') || '';
@@ -334,19 +347,26 @@ function modelChoices(engine) {
 function choiceOptions(choices,value) {
   return choices.map(item=>`<option value="${e(item.id)}" ${item.id===value?'selected':''}>${e(item.label)}</option>`).join('');
 }
-function deepSeekFields(settings=data.deepseekDefaults) {
-  const {baseUrl,timeoutSeconds,maxTokens,hasKey}=settings;
-  const hint=hasKey?'已保存员工密钥，留空保持不变':data.availability.deepseek && baseUrl===data.deepseekDefaults.baseUrl?'留空使用工作站密钥':'请输入 API Key';
+const probeHint='仅查询可用模型，不保存设置。';
+function apiFields(engine,settings) {
+  const driver=driverFor(engine);
+  const defaults=engine==='deepseek'?data.deepseekDefaults:driver;
+  const {baseUrl='',timeoutSeconds=600,maxTokens,hasKey,providerName}=settings || defaults;
+  const hint=hasKey?'已保存员工密钥，留空保持不变':driver.keyOptional || engine==='custom-api'?'本地服务未启用验证时可留空':
+    data.availability[engine] && baseUrl===defaults.baseUrl?'留空使用工作站密钥':'请输入 API Key';
   return `<fieldset class="api-fields">
-    <legend>DeepSeek 连接</legend>
-    ${field('API 基础地址',`<input type="url" name="baseUrl" value="${e(baseUrl)}" placeholder="https://api.deepseek.com" spellcheck="false" required>`)}
-    ${field('API Key',`<input type="password" name="apiKey" placeholder="${e(hint)}" maxlength="2048" autocomplete="new-password" spellcheck="false">`)}
+    <legend>${e(engineName(engine))} 连接</legend>
+    ${engine==='custom-api'?field('供应商名称（选填）',`<input name="providerName" value="${e(providerName)}" maxlength="60" placeholder="例如，团队模型服务">`)+
+      '<small>适用于兼容 OpenAI Chat Completions 的服务。基础地址可包含版本路径，例如 /v1。</small>':''}
+    ${field('API 基础地址',`<input type="url" name="baseUrl" value="${e(baseUrl)}" placeholder="${e(defaults.baseUrl || 'https://example.com/v1')}" spellcheck="false" required>`)}
+    ${field('API Key',`<input type="password" name="apiKey" placeholder="${e(hint)}" data-initial-hint="${e(hint)}" maxlength="2048" autocomplete="new-password" spellcheck="false">`)}
     ${hasKey?'<label class="choice"><input type="checkbox" name="clearKey">清除该员工保存的密钥</label>':''}
     <div class="model-row">
       ${field('请求超时（秒）',`<input name="timeoutSeconds" type="number" min="1" max="3600" value="${e(timeoutSeconds)}" required>`)}
       ${field('最大输出 Token 数',`<input name="maxTokens" type="number" min="1" max="393216" value="${e(maxTokens)}" placeholder="使用模型默认值">`)}
     </div>
-    <div class="probe">${button('deepseek-test','测试连接')}<output role="status" aria-live="polite">仅查询可用模型，不保存设置。</output></div>
+    <div class="probe">${button('deepseek-test','测试连接',engine)}<output role="status" aria-live="polite">${probeHint}</output></div>
+    <small>API 员工仅处理文字，正式任务的交付由工作站代存。</small>
   </fieldset>`;
 }
 const timeBudgets=[
@@ -431,15 +451,68 @@ function runtimeFacts(w) {
     ${mode?`<dt>执行策略</dt><dd>${e(mode.label)}${mode.id==='files'?' · 终端已禁用':''}</dd>`:''}
     ${supportsTerminalSandbox(w.engine)?`<dt>终端沙箱</dt><dd>${w.terminalSandbox===false?'<strong class="sandbox-off">关闭</strong>':'开启'}</dd>`:''}`;
 }
-function modelFields(engine,model='',effort='',settings) {
-  const models=modelChoices(engine);
-  const chosen=models.find(item=>item.id===model) || models[0];
-  const hint=engine==='gemini'?`<small>${data.availability.gemini?'已检测到 agy。请确保当前用户已通过 agy login 登录。':'未检测到 agy。请安装 Antigravity CLI 或设置 AGY_BIN。'}</small>`:'';
-  return `<div class="model-fields"><div class="model-row">${field('模型档位',`<select name="model">${choiceOptions(models,chosen?.id)}</select>`)}${field('推理强度',`<select name="reasoningEffort">${choiceOptions(chosen?.efforts || [],effort)}</select>`)}</div>${engine==='deepseek'?deepSeekFields(settings):hint+runtimeFields(engine,settings)}</div>`;
+function cliFields(engine,worker) {
+  const ready=data.availability[engine];
+  if(engine==='codex' || engine==='gemini') {
+    const hint=engine==='gemini'?(ready?'已检测到 agy。请确保当前用户已通过 agy login 登录。':'未检测到 agy。请安装 Antigravity CLI 或设置 AGY_BIN。'):
+      (ready?'使用本机 Codex CLI 的登录和配置。':'未检测到 Codex CLI。请安装或设置 CODEX_BIN。');
+    return `<small>${hint}</small>`+runtimeFields(engine,worker);
+  }
+  const driver=driverFor(engine);
+  return `<fieldset class="runtime-fields"><legend>${e(driver.label)}</legend>
+    <small class="${ready?'':'driver-missing'}">${ready?'已检测到':'未检测到'} <code>${e(driver.driver)}</code>。${ready?'':'请先安装并重启工作站。'}${engine==='deepseek-cli'?'请在工作站环境中配置 DEEPSEEK_API_KEY。':'使用本机 CLI 的登录和配置。'}</small>
+    ${driver.workspace?`<label class="choice"><input type="checkbox" name="cliWorkspace"${worker.cliWorkspace?' checked':''}>允许在正式任务中操作工程</label>
+    <small>启用后，CLI 在任务目录内启动，可能按自身权限自动执行命令、修改文件。关闭时在临时目录内启动，工作站代存文字交付。</small>`:
+      '<small>每次在临时目录中启动，工作站代存文字交付。</small>'}
+    <small>临时目录无法隔离本机文件或网络。仅向可信的 CLI 派发任务。</small>
+  </fieldset>`;
 }
-function workerSettings(form) {
+function engineOptions(provider,engine) {
+  const choices=['cli','api'].filter(k=>provider[k]).map(k=>({id:provider[k].engine,label:k.toUpperCase()}));
+  return choiceOptions(choices,engine);
+}
+function modelFields(engine,worker={}) {
+  const provider=providerFor(engine);
+  if(!provider) throw new Error('暂时无法读取供应商列表，请刷新工作站。');
+  return `<div class="model-fields">
+    <div class="model-row">
+      ${field('供应商',`<select name="provider">${choiceOptions(list('providers'),provider.id)}</select>`)}
+      ${field('接入方式',`<select name="engine">${engineOptions(provider,engine)}</select>`)}
+    </div>
+    ${worker.id && channelFor(engine)==='api'?`<p class="provider-warning" role="status" hidden>保存后将清除这名员工原有的 ${e(workerDriver(worker))} 连接设置和密钥。</p>`:''}
+    <div class="driver-fields">${driverFields(engine,worker)}</div>
+  </div>`;
+}
+const manualModel='@manual';
+function driverFields(engine,worker={}) {
+  const {model='',reasoningEffort=''}=worker;
+  const models=modelChoices(engine);
+  const editable=!['codex','gemini','deepseek'].includes(engine);
+  const current=models.find(item=>item.id===model);
+  const presets=models.some(item=>item.id);
+  const manual=editable && (!current || !presets);
+  const chosen=manual?manualModel:(current || models[0])?.id;
+  const choices=editable?[...(presets?models:[]),{id:manualModel,label:'手动填写模型 ID'}]:models;
+  const hint=engine==='custom-cli'?'provider/model，例如 qwen/qwen3-coder-flash':
+    engine.startsWith('openrouter-')?'供应商/模型，例如 openai/gpt-6.2-sol':'请输入完整模型 ID';
+  const effort=models.some(item=>item.efforts?.some(option=>option.id));
+  return `<div class="model-row model-picker"${manual && !presets?' hidden':''}>
+    ${field('模型',`<select name="model">${choiceOptions(choices,chosen)}</select>`)}
+    ${effort?field('推理强度',`<select name="reasoningEffort">${choiceOptions((current || models[0])?.efforts || [],reasoningEffort)}</select>`):''}
+  </div>
+  ${editable?`<label class="field model-id"${manual?'':' hidden'}>模型 ID
+    <input name="modelId" value="${e(manual?model:'')}" placeholder="${e(hint)}" required maxlength="200" spellcheck="false" autocomplete="off"${manual?'':' disabled'}>
+    ${channelFor(engine)==='api'?'<small>可直接填写，也可先测试连接，再从模型菜单选择。</small>':''}
+  </label>`:''}
+  ${channelFor(engine)==='api'?apiFields(engine,worker.deepseek):cliFields(engine,worker)}`;
+}
+function workerSettings(form,{discover=false}={}) {
   const fields=form.elements;
-  const options={model:fields.model.value,reasoningEffort:fields.reasoningEffort.value};
+  const model=fields.model.value===manualModel?fields.modelId.value.trim():fields.model.value;
+  if(!discover && fields.model.value===manualModel && !model) throw new Error('请填写完整的模型 ID。');
+  if(/claude|anthropic/i.test(model)) throw new Error('此模型不在工作站支持范围内，请更换模型。');
+  const options={engine:fields.engine.value,model,reasoningEffort:fields.reasoningEffort?.value || ''};
+  if(fields.cliWorkspace) options.cliWorkspace=fields.cliWorkspace.checked;
   if(data.capabilities?.runtimePolicy && fields.timeBudget) {
     options.timeBudget=fields.timeBudget.value;
     if(data.capabilities.geminiExecutionModes===true && fields.executionMode) options.executionMode=fields.executionMode.value;
@@ -453,33 +526,60 @@ function workerSettings(form) {
     }
   }
   if(fields.baseUrl) options.deepseek={
+    ...(fields.providerName?{providerName:fields.providerName.value.trim()}:{}),
     baseUrl:fields.baseUrl.value.trim(),apiKey:fields.apiKey.value.trim(),clearKey:!!fields.clearKey?.checked,
     timeoutSeconds:fields.timeoutSeconds.valueAsNumber,maxTokens:fields.maxTokens.valueAsNumber || null
   };
   return options;
 }
-async function probeDeepSeek(el) {
+function setDiscoveredModels(form,ids) {
+  const {model,modelId}=form.elements;
+  if(!modelId || !Array.isArray(ids)) return 0;
+  const old=model.querySelector('optgroup');
+  const selected=model.value;
+  old?.remove();
+  const known=new Set([...model.options].map(o=>o.value));
+  const group=document.createElement('optgroup');
+  group.label='当前连接提供的模型';
+  for(const id of ids) {
+    if(typeof id!=='string' || !id || known.has(id) || /claude|anthropic/i.test(id)) continue;
+    group.append(new Option(id,id));
+    known.add(id);
+  }
+  if(group.children.length) model.add(group);
+  model.closest('.model-picker').hidden=model.options.length===1;
+  if(known.has(selected)) model.value=selected;
+  else {
+    modelId.value=selected;
+    model.value=manualModel;
+    modelId.disabled=modelId.closest('label').hidden=false;
+  }
+  return group.children.length;
+}
+async function probeConnection(el) {
   const form=el.form, output=el.nextElementSibling;
   for(const field of form.querySelectorAll('.api-fields input')) if(!field.reportValidity()) return;
   el.disabled=true;
   output.className='pending';
   output.textContent='正在查询模型列表…';
   try {
-    const response=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({action:'deepseek.test',workerId:form.dataset.id,...workerSettings(form)})});
-    const result=await response.json();
-    if(output.className!=='pending') return;
-    output.className=response.ok?'success':'error';
-    output.textContent=response.ok?'连接成功，模型可用 · '+result.model:result.error || '连接失败，请检查配置。';
-  } catch {
+    const settings=workerSettings(form,{discover:true});
+    const result=await requestAction('deepseek.test',{workerId:form.dataset.id,...settings});
+    if(!el.isConnected || output.className!=='pending') return;
+    const added=setDiscoveredModels(form,result.models);
+    output.className='success';
+    const selected=form.elements.model.value===manualModel?settings.model:result.model;
+    output.textContent=(result.matched===false && selected?'已连接，目录未列出当前型号，请另选或核实 ID。':
+      selected?'已连接，目录包含 '+selected:'连接成功。')+(added?' 模型菜单已添加 '+added+' 项。':'');
+  } catch(error) {
     if(output.className!=='pending') return;
     output.className='error';
-    output.textContent='无法连接本地工作站，请检查服务状态。';
+    output.textContent=error instanceof TypeError?'无法连接本地工作站，请检查服务状态。':error.message;
   } finally { el.disabled=false; }
 }
 function rosterMember(member,job) {
   const state=member.dismissedAt?'已离职':statusText[job?.status] || '空闲';
-  return `<button class="worker ${member.id===workerId?'current':''}" data-action="worker" data-id="${e(member.id)}" aria-pressed="${member.id===workerId}"><span class="avatar ${member.engine==='deepseek'?'api':''}">${e([...member.name][0])}</span><span><strong>${e(member.name)}</strong>${byId('projects',projectId)?.pmId===member.id?'<span class="pm-label">PM</span>':''}${employeeNo(member)}<small>${e(engineName(member.engine))} · ${e(state)}</small></span></button>`;
+  return `<button class="worker ${member.id===workerId?'current':''}" data-action="worker" data-id="${e(member.id)}" aria-pressed="${member.id===workerId}"><span class="avatar ${channelFor(member.engine)==='api'?'api':''}">${e([...member.name][0])}</span><span><strong>${e(member.name)}</strong>${byId('projects',projectId)?.pmId===member.id?'<span class="pm-label">PM</span>':''}${employeeNo(member)}<small>${e(workerDriver(member))} · ${e(state)}</small></span></button>`;
 }
 function workersView(ctx) {
   const w=ctx?.worker;
@@ -493,23 +593,26 @@ function workersView(ctx) {
   const archive=former.length?`<details class="former-workers" data-key="former-${e(projectId)}" ${w?.dismissedAt?'open':''}><summary>离职员工（${former.length}）</summary>${former.map(member=>rosterMember(member)).join('')}</details>`:'';
   const members=`<div class="column-head"><h2>项目员工</h2><span class="tally" aria-label="在岗人数">${current.length}</span></div><div class="scroll roster">${roster}${archive}</div>`;
   if(!w) {
-    const chat=largeEmpty(former.length?'当前没有在岗员工':'创建第一个员工','为员工选择角色和智能体，然后就能从这里交办工作。',button('worker-new','添加员工','','primary'));
+    const chat=largeEmpty(former.length?'当前没有在岗员工':'创建第一个员工','为员工选择岗位、供应商和模型，然后就能从这里交办工作。',button('worker-new','添加员工','','primary'));
     return `<div class="grid"><aside class="column roster-column">${members}</aside><section class="column chat-column">${chat}</section></div>`;
   }
   const {tasks,files}=ctx;
-  const engineStatus=(driverReady(w)?'已检测到 ':'未检测到 ')+(w?.engine==='deepseek'?'API Key':w?.engine==='gemini'?'Antigravity CLI':'Codex CLI');
+  const api=channelFor(w.engine)==='api';
+  const engineStatus=api?(driverReady(w)?'已配置连接':'待配置连接'):(driverReady(w)?'已检测到 ':'未检测到 ')+engineName(w.engine);
   const model=modelChoices(w.engine).find(option=>option.id===(w.model || ''));
-  const effort=model?.efforts.find(option=>option.id===(w.reasoningEffort || ''));
+  const effort=model?.efforts?.length>1 && model.efforts.find(option=>option.id===(w.reasoningEffort || ''));
   const settings=(w.dismissedAt?'':button('worker-configure','设置模型',w.id)+button('worker-profile','岗位说明书',w.id))+button('worker-memory','工作记忆',w.id);
   const workInfo=`<div class="worker-profile"><dl class="fact-list">
     <dt>工号</dt><dd>${e(w.employeeNo || '未分配')}</dd>
-    <dt>接入方式</dt><dd>${e(engineName(w.engine))}</dd>
+    <dt>供应商</dt><dd>${e(w.deepseek?.providerName || providerFor(w.engine)?.label || engineName(w.engine))}</dd>
+    <dt>接入方式</dt><dd>${api?'API':'CLI'}</dd>
     <dt>驱动状态</dt><dd class="${driverReady(w)?'detected':'missing'}">${e(engineStatus)}</dd>
     <dt>模型档位</dt><dd>${e(model?.label || w.model || '默认')}</dd>
-    <dt>推理强度</dt><dd>${e(effort?.label || w.reasoningEffort || '默认')}</dd>
+    ${effort || w.reasoningEffort?`<dt>推理强度</dt><dd>${e(effort?.label || w.reasoningEffort)}</dd>`:''}
+    ${driverFor(w.engine)?.workspace && !['codex','gemini'].includes(w.engine)?`<dt>工程操作</dt><dd>${w.cliWorkspace?'正式任务可操作工程':'仅文字交付'}</dd>`:''}
     ${runtimeFacts(w)}
     <dt>员工目录</dt><dd><code>${e(w.workspace || '等待目录信息')}</code></dd>
-    ${!w.dismissedAt && sharedWorkspaceEnabled()?`<dt>${w.engine==='deepseek'?'文字交付代存目录':'正式任务目录'}</dt><dd><code>Shared/Workspace</code></dd>`:''}</dl>
+    ${!w.dismissedAt && sharedWorkspaceEnabled()?`<dt>${canEditProject(w)?'正式任务目录':'文字交付代存目录'}</dt><dd><code>Shared/Workspace</code></dd>`:''}</dl>
     <div class="actions">${button('worker-folder','打开员工文件夹',w.id)}${settings}</div></div>`;
   const dismissal=!w.dismissedAt?section('人员管理',button('worker-dismiss','裁员',w.id,'small quiet destructive',w.dismissBlockedReason?'disabled aria-describedby="dismiss-reason"':'')+(w.dismissBlockedReason?`<p id="dismiss-reason" class="manage-note">${e(w.dismissBlockedReason)}</p>`:'')):'';
   const tickets=tasks.slice(0,5).map(t=>`<button class="mini-row" data-action="${t.workflow==='direct'?'cv-detail':'task-open'}" data-id="${e(t.id)}">${e(t.title)}<small>${e(statusText[t.status]||t.status)}</small></button>`).join('')+
@@ -561,7 +664,7 @@ async function clickAction(action,id,el) {
     case 'folder-pick':await pickProjectFolder(el);break;
     case 'project-folder':await openFolder();break;
     case 'worker-folder':await openFolder(id);break;
-    case 'deepseek-test':await probeDeepSeek(el);break;
+    case 'deepseek-test':await probeConnection(el);break;
     case 'item-add':$('#item-list').insertAdjacentHTML('beforeend',itemEditor());break;
     case 'item-remove':el.closest('.item-editor')?.remove();break;
     case 'refresh':await refresh(true);break;
@@ -628,10 +731,23 @@ $('#dialog').addEventListener('close',()=>{
   if(!$('#dialog').open) $('#dialog-body').replaceChildren();
 });
 $('#dialog').addEventListener('input',ev=>{
-  const output=ev.target.closest('.model-fields')?.querySelector('.probe output');
+  const modelFields=ev.target.closest('.model-fields');
+  if(!modelFields) return;
+  ev.target.form.querySelector('.form-error').textContent='';
+  const output=modelFields.querySelector('.probe output');
   if(output) {
     output.className='';
-    output.textContent='仅查询可用模型，不保存设置。';
+    output.textContent=probeHint;
+    const {name,form}=ev.target;
+    const {apiKey,baseUrl}=form.elements;
+    if(['baseUrl','apiKey','clearKey'].includes(name)) {
+      // Never reuse a discovered catalog or a freshly pasted key on a different host.
+      if(name==='baseUrl') {
+        apiKey.value='';
+        apiKey.placeholder=baseUrl.value===baseUrl.defaultValue?apiKey.dataset.initialHint:'更换地址后按需重新填写密钥';
+      }
+      if(form.querySelector('.model-picker optgroup')) setDiscoveredModels(form,[]);
+    }
   }
 });
 $('#dialog').addEventListener('change',ev=>{
@@ -643,8 +759,17 @@ $('#dialog').addEventListener('change',ev=>{
     return;
   }
   if(!['worker','worker-configure','project'].includes(form?.dataset.form)) return;
-  if(field.name==='engine') {
-    form.querySelector('.model-fields').outerHTML=modelFields(field.value);
+  if(field.name==='provider' || field.name==='engine') {
+    const engine=form.elements.engine;
+    const w=byId('workers',form.dataset.id);
+    if(field.name==='provider') {
+      const provider=byId('providers',field.value);
+      const preferred=providerFor(w?.engine)?.id===provider.id?w.engine:provider[channelFor(engine.value)]?.engine;
+      engine.innerHTML=engineOptions(provider,preferred);
+    }
+    const warning=form.querySelector('.provider-warning');
+    if(warning) warning.hidden=w?.engine===engine.value;
+    form.querySelector('.driver-fields').innerHTML=driverFields(engine.value,w?.engine===engine.value?w:undefined);
     form.querySelector('.form-error').textContent='';
   } else if(field.name==='terminalSandbox') {
     form.querySelector('.sandbox-state').textContent=field.checked?'开启':'关闭';
@@ -666,10 +791,10 @@ $('#dialog').addEventListener('change',ev=>{
     form.elements.apiKey.value='';
     form.elements.apiKey.disabled=field.checked;
   } else if(field.name==='model') {
-    const engine=form.elements.engine?.value || byId('workers',form.dataset.id)?.engine;
+    const {modelId,reasoningEffort:effort,engine:{value:engine}}=form.elements;
+    if(modelId) modelId.disabled=modelId.closest('label').hidden=field.value!==manualModel;
     const choices=modelChoices(engine).find(model=>model.id===field.value)?.efforts || [];
-    const effort=form.elements.reasoningEffort;
-    effort.innerHTML=choiceOptions(choices,effort.value);
+    if(effort) effort.innerHTML=choiceOptions(choices,effort.value);
   }
 });
 $('#dialog').addEventListener('click',ev=>{
@@ -696,8 +821,8 @@ function actionDialog(action,id,el) {
     case 'worker-configure': {
       const w=byId('workers',id);
       if(!w || w.dismissedAt) throw new Error('仅可为在岗员工设置模型。');
-      modal('设置员工模型',form('worker-configure',`<p><strong>${e(employeeLabel(w))}</strong> · ${e(engineName(w.engine))}</p>`+modelFields(w.engine,w.model,w.reasoningEffort,w.engine==='deepseek'?w.deepseek:w)+
-        '<small>模型设置从下一次派发起生效。'+(w.engine==='deepseek'?'连接参数在任务开始执行时读取。':'')+'</small>','保存设置',`data-id="${e(id)}"`));
+      modal('设置员工模型',form('worker-configure',`<p><strong>${e(employeeLabel(w))}</strong> · 当前使用 ${e(workerDriver(w))}</p>`+modelFields(w.engine,w)+
+        '<small>模型设置从下一次派发起生效。切换供应商或接入方式时，未提交的密钥将清空。</small>','保存设置',`data-id="${e(id)}"`));
       return true;
     }
     case 'task-pm':
@@ -720,7 +845,7 @@ function actionDialog(action,id,el) {
     case 'file-adopt': {
       const a=byId('artifacts',id);
       if(!a) return true;
-      const hint=sharedWorkspaceEnabled()?'<small>交接后的成果会保存到 <code>Shared/Workspace</code>，DeepSeek 的文字交付由工作站代存。</small>':'';
+      const hint=sharedWorkspaceEnabled()?'<small>交接后的成果会保存到 <code>Shared/Workspace</code>，纯文字员工的交付由工作站代存。</small>':'';
       modal('采纳与交接',form('adopt',`<p class="copy">${e(artifactPath(a))}</p>`+field('交接给',`<select name="workerId"><option value="">仅采纳到项目</option>${getWorkerOptions()}</select>`)+hint,'确认',`data-id="${e(id)}"`)); return true;
     }
     case 'file-restore': {
@@ -735,7 +860,7 @@ function actionDialog(action,id,el) {
 const referenceLimitMessage='每条消息最多可附 32 个文件，含本地附件。';
 function canReferenceFile(a,worker) {
   return a && a.projectId===worker.projectId && !a.deleted &&
-    (worker.engine!=='deepseek' || (['text','html'].includes(a.kind) && a.size<=64000));
+    (canEditProject(worker) || (['text','html'].includes(a.kind) && a.size<=64000));
 }
 function referenceDialog(id) {
   const worker=selected('workers',id);
@@ -826,7 +951,7 @@ async function submitForm(el) {
   if(type.startsWith('it-')) return imageTags.submit(type,el,fd);
   if(['manual','dispatch','finalize'].includes(type) && !items.length) throw new Error('请添加至少一项员工分工。');
   if(items.some(i=>i.kind==='art' && byId('workers',i.workerId)?.engine!=='codex')) throw new Error('CLI 出图任务请选择 Codex 员工。');
-  if(items.some(i=>i.kind==='shared' && !['codex','gemini'].includes(byId('workers',i.workerId)?.engine))) throw new Error('共享工程请选择 Codex 或 Gemini 员工。');
+  if(items.some(i=>i.kind==='shared' && !canEditProject(byId('workers',i.workerId)))) throw new Error('共享工程请选择 Codex 或 Gemini 员工，或允许操作工程的其他 CLI 员工。');
   if(type==='chat'||type.startsWith('cv-')) return conversations.submit(el);
   if(await peopleUI.submit(el)) return;
   if(type==='room-open' || type==='room-say') {
@@ -993,7 +1118,7 @@ function roomComposer(m,omitDraft=false) {
   return `<form class="room-composer ${m?'':'first-post'}" data-form="${formName}" data-id="${e(id)}">
     ${m?.coordinationError?button('room-resume-coordination','只重试协调',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}
     <label for="room-text">${label}</label>
-    ${sharedWorkspaceEnabled(p)?'<small>新分工在 <code>Shared/Workspace</code> 中依次执行，DeepSeek 的文字交付由工作站代存。</small>':''}
+    ${sharedWorkspaceEnabled(p)?'<small>新分工在 <code>Shared/Workspace</code> 中依次执行，纯文字员工的交付由工作站代存。</small>':''}
     ${attachments.tray(id)}
     <textarea id="room-text" name="text" rows="${m?3:5}" maxlength="16000" placeholder="${e(hint)}" data-draft="${e(draftKey)}" ${attachments.get(id).length?'':'required'}>${omitDraft?'':e(sessionStorage.getItem(draftKey)||'')}</textarea>
     <div class="line"><div class="actions">${attachments.picker(id)}<small role="status">可拖入文件 · Ctrl + Enter 发送</small></div>
@@ -1017,7 +1142,7 @@ function roomTransferDialog(id) {
   const choices=workers().filter(w=>{
     if(!driverReady(w) || w.id===r.workerId || (m.assistance && w.id===m.requesterId)) return false;
     if(codexOnly && w.engine!=='codex') return false;
-    if(w.engine==='deepseek' && files.some(a=>!['text','html'].includes(a.kind) || a.size>64000)) return false;
+    if(!canEditProject(w) && files.some(a=>!['text','html'].includes(a.kind) || a.size>64000)) return false;
     if(review && files.some(a=>a.workerId===w.id)) return false;
     if(review && m.reviewerIds?.includes(r.workerId) && m.reviewerIds.includes(w.id)) return false;
     return true;
@@ -1038,7 +1163,7 @@ function roomTeam() {
   const staff=workers();
   return panel('项目员工',`<div class="room-side-body">${staff.map(w=>{
     const unavailable=!driverReady(w);
-    return `<div class="room-member"><strong>${e(w.name)}</strong>${employeeNo(w)}<small>${e(engineName(w.engine))}${unavailable?' · 未接入':''}</small><p>${e(w.role)}</p></div>`;
+    return `<div class="room-member"><strong>${e(w.name)}</strong>${employeeNo(w)}<small>${e(workerDriver(w))}${unavailable?' · 未接入':''}</small><p>${e(w.role)}</p></div>`;
   }).join('') || '<small>项目暂无员工</small>'}</div>`);
 }
 function roomRuns(m) {
@@ -1135,12 +1260,12 @@ function itemEditor(item={}) {
       </select>
       ${button('item-remove','移除','','small quiet')}
     </div>
-    <small class="shared-hint" ${item.kind==='shared'?'':'hidden'}>派发后，所选 Codex 或 Gemini 员工可读写项目的 <code>Shared/Workspace</code> 目录。同一项目的共享工程任务依次执行。</small>
+    <small class="shared-hint" ${item.kind==='shared'?'':'hidden'}>派发后，所选 CLI 员工可读写项目的 <code>Shared/Workspace</code> 目录。同一项目的共享工程任务依次执行。</small>
     <textarea name="item-brief" required aria-label="员工任务" rows="2" placeholder="这位员工需要交付什么？">${e(item.brief||'')}</textarea>
   </div>`;
 }
 function itemsEditor(initial=[]) {
-  const hint=sharedWorkspaceEnabled()?'<small>常规任务和 CLI 出图在 <code>Shared/Workspace</code> 中依次执行，DeepSeek 的文字交付由工作站代存。</small>':'';
+  const hint=sharedWorkspaceEnabled()?'<small>常规任务和 CLI 出图在 <code>Shared/Workspace</code> 中依次执行，纯文字员工的交付由工作站代存。</small>':'';
   return `<fieldset><legend>员工分工</legend>${hint}<div id="item-list">${(initial.length?initial:[{}]).map(itemEditor).join('')}</div><div class="actions">${button('item-add','＋ 增加分工','','small quiet')}</div></fieldset>`;
 }
 

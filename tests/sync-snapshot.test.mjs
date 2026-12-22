@@ -23,6 +23,26 @@ function fixture(t) {
 }
 const text=file=>readFileSync(file,'utf8');
 
+test('新接入方式要求目标工作站支持新版驱动，工程权限和连接密钥保留在原设备',async t=>{
+  const {a,b,id,worker,dir,game}=fixture(t);
+  a.patch('workers',worker.id,{engine:'qwen-cli',model:'qwen4-max',cliWorkspace:true});
+  a.add('deepseek',{id:worker.id,engine:'qwen-api',secret:'device-only'});
+  const q=a.add('runs',{kind:'work',projectId:id,workerId:worker.id,status:'queued',engine:'qwen-cli',cliWorkspace:true});
+  mkdirSync(join(game,'.qwen'));
+  writeFileSync(join(game,'.qwen','settings.json'),'device-only');
+  const {digest,metadata}=await exportProject(a,id,dir);
+  assert.equal(metadata.minimumStudioVersion,'0.2.2');
+  assert.equal(digest,await localFingerprint(a,id));
+  const manifest=text(join(dir,'state','snapshot.json'));
+  assert.doesNotMatch(manifest,/device-only|cliWorkspace|\.qwen/);
+  assert.equal(JSON.parse(manifest).minimumStudioVersion,'0.2.2');
+  await importProject(b,id,dir,digest);
+  assert.equal(b.get('workers',worker.id).engine,'qwen-cli');
+  assert.equal(b.get('workers',worker.id).cliWorkspace,undefined);
+  assert.equal(b.get('runs',q.id).cliWorkspace,undefined);
+  assert.equal(b.get('deepseek',worker.id),null);
+});
+
 test('导出、摘要扫描与接管预处理期间可以响应其他项目操作',async t=>{
   const {a,b,id,game,dir}=fixture(t);
   const other=b.createProject('其他项目');

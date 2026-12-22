@@ -118,8 +118,8 @@ function desktopCollections(store) {
   const names=['artifacts','messages','meetings','imageNotes'];
   const issued=new Map();
   let latest;
-  return token=>{
-    const versions=names.map(name=>store.collectionRevision(name));
+  return (token,catalogHash)=>{
+    const versions=[...names.map(name=>store.collectionRevision(name)),catalogHash];
     if(!latest || versions.some((v,i)=>latest.versions[i]!==v)) {
       latest={token:randomUUID(),versions};
       issued.set(latest.token,versions);
@@ -127,7 +127,7 @@ function desktopCollections(store) {
     }
     const previous=issued.get(token);
     const reused=previous ? names.filter((name,i)=>previous[i]===versions[i]) : [];
-    return {token:latest.token,reused};
+    return {token:latest.token,reused,reuseCatalog:previous?.at(-1)===catalogHash};
   };
 }
 
@@ -214,20 +214,26 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
       if(url.pathname==='/api/state') {
         const drivers=availability();
         const catalog=modelCatalog();
-        const catalogHash=createHash('sha256').update(JSON.stringify(catalog)).digest('base64url');
+        const catalogHash=createHash('sha256').update(JSON.stringify([catalog,drivers])).digest('base64url');
         // An already-open tab can keep polling across the first Alaya restart.
         const legacy=!req.headers['x-alaya-view'] && req.headers['x-sworld-view']==='desktop';
         const desktopView=legacy || req.headers['x-alaya-view']==='desktop';
         const token=req.headers[legacy?'x-sworld-collections':'x-alaya-collections'];
-        const view=desktopView ? collections(token) : null;
+        const view=desktopView ? collections(token,catalogHash) : null;
         const version=desktopView ? store.collectionRevision() : store.revision();
         // Desktop payloads can omit different fields for the same logical state.
-        const tag=(desktopView?'W/"desktop-':'"')+[instance,version,Number(drivers.codex),Number(drivers.gemini),Number(drivers.deepseek),catalogHash].join('-')+'"';
+        const tag=(desktopView?'W/"desktop-':'"')+[instance,version,catalogHash].join('-')+'"';
         res.setHeader('Vary','X-Alaya-View, X-Alaya-Collections, X-Sworld-View, X-Sworld-Collections');
         if(view) res.setHeader(legacy?'X-Sworld-Collections':'X-Alaya-Collections',view.token);
         res.setHeader('ETag',tag);
         if(req.headers['if-none-match']===tag && (!view || token===view.token)) {res.writeHead(304);return res.end();}
-        return json(res,200,studio.state(catalog,{desktop:desktopView,reused:view?.reused,ready:drivers}));
+        const state=studio.state(catalog,{desktop:desktopView,reused:view?.reused,ready:drivers});
+        if(view?.reuseCatalog && !legacy) {
+          state.reuseCatalog=true;
+          delete state.providers;
+          delete state.modelCatalog;
+        }
+        return json(res,200,state);
       }
       const path=url.pathname==='/'?'/index.html':url.pathname==='/favicon.ico'?'/alaya.ico':url.pathname;
       const usage=/^\/api\/meetings\/([\w-]+)\/usage$/.exec(path);

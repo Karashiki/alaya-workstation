@@ -89,6 +89,7 @@ try {
   if(process.env.ALAYA_QA_SHOTS) await page.screenshot({path:join(process.env.ALAYA_QA_SHOTS,'new-project.png')});
   await submit();
   await dialog.locator('[name=pmName]').fill('执行编辑');
+  await dialog.locator('[name=provider]').selectOption('openai');
   await dialog.locator('[name=engine]').selectOption('codex');
   await submit();
   await dialog.waitFor({state:'hidden'});
@@ -138,6 +139,7 @@ try {
   await button('worker-new').click();
   await dialog.locator('[name=name]').fill('校样编辑');
   await dialog.locator('[name=role]').fill('校对稿件');
+  await dialog.locator('[name=provider]').selectOption('deepseek');
   await dialog.locator('[name=engine]').selectOption('deepseek');
   const tier=app.studio.state().modelCatalog.deepseek.find(m=>m.id && m.efforts.some(e=>e.id));
   await dialog.locator('[name=model]').selectOption(tier.id);
@@ -296,6 +298,7 @@ try {
   assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'窄屏项目存放位置溢出');
   await submit();
   await dialog.locator('[name=pmName]').fill('游戏制作人');
+  await dialog.locator('[name=provider]').selectOption('openai');
   await dialog.locator('[name=engine]').selectOption('codex');
   await submit();
   await dialog.waitFor({state:'hidden'});
@@ -305,9 +308,11 @@ try {
   await button('worker-new').click();
   await dialog.locator('[name=name]').fill('技术编辑');
   await dialog.locator('[name=role]').fill('制作网页');
+  await dialog.locator('[name=provider]').selectOption('deepseek');
   await dialog.locator('[name=engine]').selectOption('deepseek');
   await key.fill('discard-on-change');
   assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'窄屏 API 设置溢出');
+  await dialog.locator('[name=provider]').selectOption('google');
   await dialog.locator('[name=engine]').selectOption('gemini');
   assert.equal(await key.count(),0);
   await dialog.locator('[name=model]').selectOption('gemini-4-neon');

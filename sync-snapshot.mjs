@@ -18,10 +18,11 @@ const maxIndex = 256 * 1024 ** 2;
 const ignored = new Set([
   '.git', '.svn', '.hg', '.bzr', '.gitconfig', '.inputs', ...scratchFolders, '.recovery', '.studio',
   '.studio-backups', '.codex', '.gemini', '.claude', '.azure', '.gnupg', '.config', '.docker',
-  '.pypirc', '.yarnrc.yml', 'auth.json', '_netrc', 'node_modules', '.venv', '__pycache__', '.cache', '.vs'
+  '.pypirc', '.yarnrc.yml', 'auth.json', '_netrc', 'node_modules', '.venv', '__pycache__', '.cache', '.vs',
+  '.qwen', '.kimi', '.zcode', '.dsh', '.minimax', '.grok', '.codebuddy', '.opencode', '.ollama', '.lmstudio'
 ]);
 const unityLocal = new Set(['library','temp','logs','obj','usersettings']);
-const localPolicy = ['terminalSandbox','allowedCommands','executionMode','toolProfile'];
+const localPolicy = ['terminalSandbox','allowedCommands','executionMode','toolProfile','cliWorkspace'];
 const localFields = new Set([
   'workspace','baseDir','pmError','cwd','rollout','forkFrom','threadId','geminiThreadId',
   'artistThreadId','plannerThreadId','assessmentThread','hostPromptChars','sessionId',
@@ -387,9 +388,17 @@ function runFileJob(input) {
     });
   });
 }
-function scanProject(store,projectId,destination,metadata=syncMetadata()) {
-  return runFileJob({projectId,metadata,records:store.transfer.read(projectId),workspace:store.projectDir(projectId),
-    destination,blobDirectory:destination && store.transfer.blobs()});
+function scanProject(store,projectId,destination,metadata) {
+  const records=store.transfer.read(projectId);
+  if(metadata===undefined) {
+    metadata=syncMetadata();
+    // Older schedulers cannot route new engine IDs or select Helium. Keep
+    // old projects interoperable and compare old digests with their original envelope.
+    if(records.records.workers.some(w=>!w.dismissedAt && (!['codex','gemini','deepseek'].includes(w.engine) ||
+      w.engine==='gemini' && w.model==='gemini-helium'))) metadata.minimumStudioVersion='0.2.2';
+  }
+  return runFileJob({projectId,metadata,records,workspace:store.projectDir(projectId),
+    destination,blobDirectory:destination && store.transfer.blobs()}).then(result=>({...result,metadata}));
 }
 export async function exportProject(store,projectId,dir) {
   const target=directory(dir,'',true);
@@ -424,11 +433,12 @@ function localize(data,prior,target) {
     if (previous?.engine===worker.engine) {
       for (const key of localPolicy) if (Object.hasOwn(previous,key)) worker[key]=previous[key];
     }
-    if (worker.engine!=='deepseek') worker.terminalSandbox ??= true;
+    if (['codex','gemini'].includes(worker.engine)) worker.terminalSandbox ??= true;
     workers.set(worker.id,worker);
   }
   for (const run of records.runs) {
     if (['codex','gemini'].includes(run.engine)) run.terminalSandbox=workers.get(run.workerId).terminalSandbox!==false;
+    else if(workers.get(run.workerId).cliWorkspace===true && ['work','handoff','room-work','room-review'].includes(run.kind)) run.cliWorkspace=true;
   }
 }
 

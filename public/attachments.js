@@ -47,14 +47,14 @@ const attachments = (() => {
   function add(form,files) {
     const {id}=form.dataset;
     const current=get(id), next=[...current];
-    const deepseek=byId('workers',id)?.engine==='deepseek';
+    const worker=byId('workers',id);
     const linked=refs.get(id)?.length || 0;
     let issue='';
     for(const file of files) {
       if(next.length+linked>=limit) { issue='每条消息最多可附 32 个文件，含引用文件。'; break; }
       if(file.size>maxSize) { issue=`「${file.name}」超过 12 MiB，未添加。`; continue; }
-      if(deepseek && (file.size>64000 || !/\.(md|txt|csv|tsv|json|js|ts|css|yml|yaml|xml|py|cs|toml|ini|log|html?)$/i.test(file.name))) {
-        issue='DeepSeek 工位仅支持每份 64 KB 以内的文本附件。图片或文档可交给 Codex 或在会议室上传。';
+      if(worker && !canEditProject(worker) && (file.size>64000 || !/\.(md|txt|csv|tsv|json|js|ts|css|yml|yaml|xml|py|cs|toml|ini|log|html?)$/i.test(file.name))) {
+        issue=workerDriver(worker)+' 工位仅支持每份 64 KB 以内的文本附件。图片或文档可交给 Codex 或在会议室上传。';
         continue;
       }
       const url=/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)?URL.createObjectURL(file):null;

@@ -359,6 +359,10 @@ function openRecords(root, db) {
     changed(name,next);
     return next;
   }
+  function clearConnection(id) {
+    const {changes}=db.prepare("DELETE FROM records WHERE collection='deepseek' AND id=?").run(identifier(id));
+    if(changes) changed('deepseek');
+  }
   function tx(fn) {
     const savepoint = 's' + ++sequence;
     const start = created.length;
@@ -1176,7 +1180,7 @@ function openRecords(root, db) {
     blobs:()=>chain(root,['blobs'],false)
   };
   const changes = db.prepare('SELECT total_changes() AS n');
-  return { rows, queuedRuns, get, add, patch, tx, writeDocument, revision: () => changes.get().n, collectionRevision, desktopRuns, recentEvents,
+  return { rows, queuedRuns, get, add, patch, tx, clearConnection, writeDocument, revision: () => changes.get().n, collectionRevision, desktopRuns, recentEvents,
     projectDir, workerDir, sharedWorkspace, workspaceFiles,
     workspaceFolder, workspaceImages, checkedImageHash, openWorkspaceFile,
     projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, publish, adopt, saveMinutes,

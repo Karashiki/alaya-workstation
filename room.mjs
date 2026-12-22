@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { workspaceEnabled } from './providers.mjs';
 import { namedTransfer } from './meeting-transfer.mjs';
 import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxHandoffFiles, meetingThreadKey, passiveText, staffList, workerPrompt } from './room-context.mjs';
 import { environmentBlockNotice, isEnvironmentBlock } from './review-block.mjs';
@@ -279,7 +280,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       if(a.taskId===room.taskId && !room.inputIds?.includes(id) &&
         room.entries.some(e=>e.superseded && e.runId===a.runId)) throw new Error('交接版本已被新要求替代，请选择当前版本');
       if(a.projectId!==room.projectId || a.deleted) throw new Error('交接文件不在当前项目或版本已删除');
-      if(worker?.engine==='deepseek' && (!['text','html'].includes(a.kind) || a.size>64000)) throw new Error('此文件需要能够读取该格式的 Codex 员工');
+      if(worker && !workspaceEnabled(worker) && (!['text','html'].includes(a.kind) || a.size>64000)) throw new Error('此文件需要能够读取该格式的 Codex 员工');
     }
     return [...new Set(ids)];
   }

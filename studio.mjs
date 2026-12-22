@@ -15,7 +15,8 @@ import { buildReceipt, canBuildUnity, isUnityProject, unityBuildInstructions, un
 import { createMeetingSessions } from './meeting-sessions.mjs';
 import { visualInputs } from './visual-inputs.mjs';
 import { modelCatalog, normalizeModelSettings } from './models.mjs';
-import { deepSeekConnections, deepSeekDefaults, testDeepSeek } from './deepseek.mjs';
+import { deepSeekConnections, deepSeekDefaults, testProvider } from './deepseek.mjs';
+import { getEngine, isApi, nativeSession, providerCatalog, workspaceEnabled } from './providers.mjs';
 
 const active = new Set(['queued', 'running', 'waiting']);
 const tables = ['projects', 'workers', 'tasks', 'runs', 'messages', 'artifacts', 'approvals', 'meetings', 'events', 'imageNotes'];
@@ -160,18 +161,41 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   }
   function saveConnection(worker, fields) {
     if (fields === undefined) return;
-    if (worker.engine !== 'deepseek') throw new InputError('仅 DeepSeek 员工可设置 API 连接');
-    try { deepseek.save(worker.id,fields); }
+    if (!isApi(worker.engine)) throw new InputError('CLI 员工请通过本机驱动配置连接');
+    try { deepseek.save(worker.id,fields,worker.engine); }
     catch (error) { throw new InputError(error.message); }
   }
   function isAvailable(w,ready) {
-    return w.engine==='deepseek' ? deepseek.describe(w.id,ready).configured : ready[w.engine];
+    return isApi(w.engine) ? deepseek.describe(w.id,ready,w.engine).configured : !!getEngine(w.engine) && ready[w.engine];
+  }
+  function connection(w) {
+    return isApi(w.engine)?{deepseekConfig:deepseek.resolve(w.id,undefined,w.engine)}:{};
+  }
+  function resetSessions(w) {
+    // CLI thread identifiers, cached connections and permissions belong to
+    // the old driver. Keep transcripts and deliveries for context recovery.
+    const clear=(table,record,match)=>{
+      const entries=Object.entries(record.threads || {});
+      const kept=entries.filter(([key])=>!match(key));
+      if(kept.length!==entries.length) patch(table,record.id,{threads:Object.fromEntries(kept)});
+    };
+    for(const t of store.rows('tasks')) if(t.projectId===w.projectId) {
+      clear('tasks',t,key=>key.startsWith(w.id+'-'));
+      if(t.comic && [t.comic.plannerId,t.comic.artistId].includes(w.id)) {
+        const field=t.comic.artistId===w.id?'artistThreadId':'plannerThreadId';
+        patch('tasks',t.id,{comic:{...t.comic,[field]:null}});
+      }
+    }
+    for(const room of store.rows('meetings')) if(room.projectId===w.projectId) {
+      clear('meetings',room,key=>key==='host'?room.hostId===w.id:key.split(':').at(-1)===w.id);
+    }
+    meetingSessions.releaseWorker(w.id);
   }
   function newWorker(projectId, name, role, engine, settings = {}) {
     row('projects', projectId);
     const w=add('workers', {projectId, name:line(name,'员工名称',60), role:line(role || (settings.templateId?'岗位待配置':''),'岗位职责',4000),engine,
       ...modelSettings(engine, settings),...policySettings(engine,settings),threadId:null,employeeNo:store.nextEmployeeNo()});
-    saveConnection(w,settings.deepseek);
+    saveConnection(w,settings.deepseek ?? (engine==='custom-api'?{}:undefined));
     try { return knowledge.setup(store.createWorkspace(w),settings); }
     catch (error) { throw new InputError('无法创建员工，'+error.message); }
   }
@@ -247,7 +271,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const worker = workerIn(projectId, item.workerId);
       const kind = item.kind === 'art' ? 'art' : allowShared && item.kind === 'shared' ? 'shared' : 'work';
       if (kind === 'art' && worker.engine !== 'codex') throw new InputError('出图任务需要 Codex 员工');
-      if (kind === 'shared' && !['codex','gemini'].includes(worker.engine)) throw new InputError('共享工程需要 Codex 或 Gemini 员工');
+      if (kind === 'shared' && !workspaceEnabled(worker)) throw new InputError('共享工程需要有工程访问权限的 CLI 员工');
       return {id:randomUUID(),workerId:worker.id,brief:line(item.brief,'任务内容'),kind,status:'draft'};
     });
   }
@@ -264,9 +288,11 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const model=modelCatalog().codex.find(m=>m.id===(w.model ?? ''));
       if(model?.efforts.some(e=>e.id==='low')) reasoningEffort='low';
     }
+    if(kind==='art' && w.engine!=='codex') throw new InputError('出图任务需要 Codex 员工');
     const run = add('runs',{workerId:w.id,projectId:w.projectId,engine:w.engine,source:fields.roomRole==='worker' || fields.source==='pm'?'pm':'user',queueOrder:Date.now(),model:w.model ?? '',
       reasoningEffort,kind,prompt,taskId:null,status:'queued',...fields,shared,
-      ...(['gemini','codex'].includes(w.engine)?{terminalSandbox:w.terminalSandbox!==false}:{})});
+      ...(nativeSession(w.engine)?{terminalSandbox:w.terminalSandbox!==false}:
+        getEngine(w.engine)?.workspace?{cliWorkspace:production.has(kind) && workspaceEnabled(w)}:{})});
     if(!fields.silent) message(run,'user',fields.displayPrompt || prompt,{quoteId:fields.quoteId,artifactIds:fields.artifactIds});
     queueMicrotask(pump);
     return run;
@@ -376,7 +402,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const {text,imageIndexes}=visualInputs(ids.map(id=>row('artifacts',id)));
       return {files,text,images:imageIndexes.map(index=>files[index])};
     }
-    if(w.engine!=='deepseek') {
+    if(workspaceEnabled(run)) {
       const images=w.engine==='codex' ? files.filter((file,index)=>
         row('artifacts',ids[index]).kind==='image' && /\.(png|jpe?g|webp)$/i.test(file)) : [];
       // Keep skill-like tokens in a filename inert without changing the staged file.
@@ -405,7 +431,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     }
     const text=ids.map(id=>{
       const a=row('artifacts',id);
-      if (!['text','html'].includes(a.kind) || statSync(store.file(id)).size>64000) throw new Error('DeepSeek 文字工位支持每份 64 KB 以内的文本附件。此文件可交给 Codex 员工。');
+      if (!['text','html'].includes(a.kind) || statSync(store.file(id)).size>64000) throw new Error('文字工位支持每份 64 KB 以内的文本附件。此文件可交给有工程权限的 CLI 员工。');
       return '交接文件 '+a.name+' 的内容：\n'+readFileSync(store.file(id),'utf8');
     }).join('\n');
     return {files,text};
@@ -413,11 +439,13 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   async function execute(run,controller) {
     const w=row('workers',run.workerId);
     const signal=controller.signal, slot=live.get(run.id);
+    const filesAllowed=workspaceEnabled(run);
     const task=run.taskId && row('tasks',run.taskId);
     const clock=runClock(run);
     let snapshotPhase,started=false,monitor,unity;
     try {
       store.tx(()=>setRun(run,'running',{startedAt:new Date().toISOString()}));
+      if(run.engine!==w.engine) throw new Error('员工的接入方式已变化，请重新派工。');
       const cwd=store.runDir(run);
       const inputs=clock.measure('inputsMs',()=>prepareInputs(w,run,run.artifactIds));
       snapshotPhase='开工前快照';
@@ -428,7 +456,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const recent=[];
       // A newly paired machine has the transcript but no native CLI thread.
       if(!run.roomId && !run.comicStep && run.kind!=='plan' &&
-        (task || run.kind==='chat' && (w.engine==='deepseek' || !w.threadId))) {
+        (task || run.kind==='chat' && (!nativeSession(w.engine) || !w.threadId))) {
         const messages=store.rows('messages');
         const sources=new Map();
         for(let i=messages.length-1;i>=0 && recent.length<16;i--) {
@@ -448,20 +476,21 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const prefix=w.engine==='codex' && run.roomId ? passiveText(role)+'\n\n' : direct?role+'\n\n':'';
       const history=recent.length?'本话题的近期历史，仅供恢复上下文：\n'+recent.join('\n').slice(-18000):'';
       if(direct && history) parts.push(history);
-      if(run.shared && w.engine!=='deepseek') {
+      if(run.shared && filesAllowed) {
         parts.push('当前工作目录就是本项目的共享工程根目录 Shared/Workspace。正式资产直接保存到这里的对应位置，先检查已有文件，保留其他员工的修改。Unity 工程沿用 Assets、Packages 和 ProjectSettings，不要嵌套新工程。仅使用本轮指定的 .inputs 附件，不要改动原件。用户需要时可在交付台下载工程，无需自行压缩。');
         event(run.id,'本轮工作目录为 Shared/Workspace');
       } else if(project.settings?.sharedWorkspace && ['room-coordinate','plan'].includes(run.kind)) {
-        parts.push('正式资产统一保存在 Shared/Workspace。请将工程文件的编辑和测试交给 Codex 或 Gemini 员工，他们在同一工程目录中依次执行，可以直接接续已有文件。DeepSeek 仅处理文字。交付台可按需下载完整工程，无需派工打包源码。');
+        parts.push('正式资产统一保存在 Shared/Workspace。请将工程文件的编辑和测试交给有工程权限的 CLI 员工，他们在同一工程目录中依次执行，可以直接接续已有文件。交付台可按需下载完整工程，无需派工打包源码。');
         let workspace;
         try { workspace=store.sharedWorkspace(project.id); } catch { /* Coordination can continue without a usable build directory. */ }
         if(workspace && isUnityProject(workspace)) parts.push('需要 Unity Windows x64 新构建时，请将构建任务分配给 Codex 员工或具备开发权限的 Gemini 员工，指示使用工作站工具 unity_build_windows。由负责人在工位批准，主持人不得代为审批。');
       }
-      if (['codex','gemini'].includes(w.engine)) {
+      if (filesAllowed) {
         const prefix=run.shared?'../../':'../../../';
         parts.push('只在当前工作目录内写入文件。需要项目资料时可只读查看 '+prefix+'Resources、'+prefix+'Docs 和 '+prefix+'Deliverables。不要访问其他工位或项目。');
         parts.push('运行测试时，将浏览器用户数据目录、临时解包和缓存放在当前工位的 .alaya-tmp/ 下。报告、复现截图及最终成品保存在该目录之外，以便交付。');
       }
+      if(!filesAllowed) parts.push('本轮只处理所给文字，禁止读取本机文件、运行命令或调用外部工具。直接返回完整文字成果，工作站会代存正式文字交付。');
       if(!direct && history) parts.push(history);
       // A meeting carries its own brief, user changes and handoff context.
       if (task && !run.roomId && run.kind!=='plan') parts.push('整张工单的目标：'+task.brief+(task.summary?'\n上次任务摘要：'+task.summary:''));
@@ -469,7 +498,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         for(let i=0;i<parts.length;i++) parts[i]=passiveText(parts[i]);
       }
       if(inputs.text) parts.push(inputs.text);
-      const annotate=!run.comicStep && w.engine!=='deepseek' && (production.has(run.kind) || run.kind==='chat');
+      const annotate=!run.comicStep && filesAllowed && (production.has(run.kind) || run.kind==='chat');
       const annotations=[];
       if(annotate) parts.push(passiveText(imageInstructions(imageNotes.vocabulary(project.id),run.kind==='room-review')));
       if(run.kind==='art') parts.push('请使用内置 $imagegen 生成真实图片文件，并交付到当前工位目录。');
@@ -520,7 +549,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       let partial='',lastUpdate=0,result,previous='';
       const instructions=[];
       do {
-        const supplements=w.engine==='deepseek'?store.rows('messages').filter(m=>m.runId===run.id && ['sent','pending'].includes(m.delivery)):desk.pending(run);
+        const supplements=!nativeSession(w.engine)?store.rows('messages').filter(m=>m.runId===run.id && ['sent','pending'].includes(m.delivery)):desk.pending(run);
         // Retain prior restrictions across turns without resending the same messages.
         if(w.engine==='gemini') instructions.push(...supplements);
         const policy=w.engine==='gemini' ? geminiPolicy(store,row('workers',w.id),run,cwd,run.kind==='room-coordinate',instructions) : null;
@@ -565,7 +594,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         result=await runAgent({engine:w.engine,workerId:w.id,cwd,
           ...(buildTool && w.engine==='codex'?{unityBuild:unity.invoke}:{}),
           model:run.model ?? '',reasoningEffort:run.reasoningEffort ?? '',
-          ...(w.engine==='deepseek' ? {deepseekConfig:deepseek.resolve(w.id)} : {}),
+          ...connection(w),cliWorkspace:run.cliWorkspace===true,
           prompt:current.filter(Boolean).join('\n\n'),signal:executionSignal,art:run.kind==='art',
           managedTimeout:!!monitor,onActivity:monitor?.activity,onHealthProbe:monitor?.health,
           ...(policy?{geminiSettings:policy.settings,readOnly:!!policy.contextOnly}:{}),
@@ -643,10 +672,10 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
             return '';
           }).replace(/<wait-user\s*\/>/i,()=>{run.waitingForReply=true;return '';}).trim();
         }
-        if(w.engine==='deepseek' && ['work','handoff'].includes(run.kind) && !run.support && !run.waitingForReply) writeFileSync(join(cwd,'delivery-'+run.id+'.md'),text,{flag:'wx'});
+        if(!filesAllowed && ['work','handoff'].includes(run.kind) && !run.support && !run.waitingForReply) writeFileSync(join(cwd,'delivery-'+run.id+'.md'),text,{flag:'wx'});
         if(run.kind==='plan') finishPlan(run,text);
         snapshotPhase='交付快照';
-        const artifacts=clock.measure('collectMs',()=>store.collect(run,{imagePaths:result.imagePaths || [],textFallback:run.kind==='room-work' && (!run.shared || w.engine==='deepseek')?text:undefined}));
+        const artifacts=clock.measure('collectMs',()=>store.collect(run,{imagePaths:result.imagePaths || [],textFallback:run.kind==='room-work' && (!run.shared || !filesAllowed)?text:undefined}));
         snapshotPhase=undefined;
         if(unity?.result) patch('runs',run.id,{unityBuild:unity.result});
         if(annotations.length) imageNotes.record(run,artifacts,annotations);
@@ -749,7 +778,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const cwd=store.runDir(check);
       const result=await runAgent({engine:w.engine,workerId:w.id,cwd,signal,...readOnlySettings(w,cwd,check),
         readOnly:true,unattended:true,onTiming:clock.onTiming,prompt:check.prompt,model:check.model,reasoningEffort:check.reasoningEffort,
-        ...(w.engine==='deepseek'?{deepseekConfig:deepseek.resolve(w.id)}:{outputSchema:adjustmentSchema}),
+        ...connection(w),...(nativeSession(w.engine)?{outputSchema:adjustmentSchema}:{}),
         onThread:threadId=>patch('runs',check.id,{assessmentThread:threadId}),
         onDelta:()=>{},onEvent:text=>event(check.id,text),approve:()=>false});
       if(result.modelUsage) patch('runs',check.id,{modelUsage:result.modelUsage});
@@ -919,16 +948,29 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       case 'worker.create': return newWorker(data.projectId,data.name,data.role,data.engine,data);
       case 'worker.configure': {
         const w=employed(row('workers',data.workerId));
-        const settings=modelSettings(w.engine,{
-          model:data.model===undefined?w.model:data.model,
-          reasoningEffort:data.reasoningEffort===undefined?w.reasoningEffort:data.reasoningEffort
+        const engine=data.engine ?? w.engine;
+        const changed=engine!==w.engine;
+        if(changed && ([...live.values()].some(slot=>slot.workerId===w.id) ||
+          store.rows('runs').some(r=>r.workerId===w.id && (active.has(r.status) || r.status==='paused')))) {
+          throw new InputError('请先完成或取消该员工的排队、执行中和暂停任务，再切换供应商或接入方式',409);
+        }
+        const current=changed?{}:w;
+        const settings=modelSettings(engine,{
+          model:data.model===undefined?current.model:data.model,
+          reasoningEffort:data.reasoningEffort===undefined?current.reasoningEffort:data.reasoningEffort
         });
-        saveConnection(w,data.deepseek);
+        const policy=policySettings(engine,data,current);
+        if(changed && isApi(w.engine)) store.clearConnection(w.id);
+        saveConnection({...w,engine},data.deepseek ?? (changed && isApi(engine)?{}:undefined));
+        if(changed) resetSessions(w);
         if(row('projects',w.projectId).pmId===w.id) {
           patch('projects',w.projectId,{pmError:null});
           queueMicrotask(pump);
         }
-        return patch('workers',w.id,{...settings,...policySettings(w.engine,data,w)});
+        return patch('workers',w.id,{engine,...settings,...(changed?{
+          threadId:null,cliWorkspace:undefined,timeBudget:undefined,terminalSandbox:undefined,
+          executionMode:undefined,toolProfile:undefined,allowedCommands:undefined
+        }:{}),...policy});
       }
       case 'chat.send': return desk.send(data,decision);
       case 'support.request': return desk.request({...data,runId:null});
@@ -1196,16 +1238,19 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           return await runAgent({engine:w.engine,workerId:w.id,cwd,...readOnlySettings(w,cwd),
             signal:AbortSignal.any([controller.signal,AbortSignal.timeout(18000)]),prompt,model:w.model,reasoningEffort:w.reasoningEffort,
             readOnly:true,unattended:true,onEvent:()=>{},onThread:()=>{},approve:()=>false,
-            ...(w.engine==='deepseek'?{deepseekConfig:deepseek.resolve(w.id)}:{})});
+            ...connection(w)});
         } finally {live.delete(key);queueMicrotask(pump);}
       });
     },
     async testConnection(data) {
       if (closing) throw new InputError('工作站正在停止',503);
       const worker=data.workerId && employed(row('workers',data.workerId));
-      if (worker && worker.engine!=='deepseek') throw new InputError('仅可测试 DeepSeek 员工的 API 连接');
-      const {model}=modelSettings('deepseek',{model:data.model ?? worker?.model,reasoningEffort:data.reasoningEffort});
-      try { return await testDeepSeek(deepseek.resolve(worker?.id,data.deepseek),model); }
+      const engine=data.engine ?? worker?.engine ?? 'deepseek';
+      if (!isApi(engine)) throw new InputError('请选择 API 接入方式');
+      const selected=data.model ?? (worker?.engine===engine?worker.model:'');
+      const model=selected==='' && !getEngine(engine).defaultModel
+        ? '' : modelSettings(engine,{model:selected,reasoningEffort:data.reasoningEffort}).model;
+      try { return await testProvider(deepseek.resolve(worker?.id,data.deepseek,engine),model,engine); }
       catch (error) { throw new InputError(error.message); }
     },
     state(catalog = modelCatalog(), {desktop=false,reused=[],ready=availability()}={}) {
@@ -1229,10 +1274,11 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         staffing={...state,meetings:reviewerMeetings.meetings};
       }
       state.workers = state.workers.map(w=>({...w,dismissBlockedReason:dismissBlockedReason(w,staffing),
-        ...(w.engine==='deepseek' ? {deepseek:deepseek.describe(w.id,ready)} : {})}));
+        ...(isApi(w.engine) ? {deepseek:deepseek.describe(w.id,ready,w.engine)} : {})}));
       state.projects=state.projects.map(p=>({...p,blockedReason:blockedReason(p,ready)}));
       return {...state,...knowledge.state(),capabilities:{meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
-        projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults()};
+        projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults(),
+        providers:providerCatalog(deepSeekDefaults().baseUrl)};
     },
     shutdown() {
       closing=true;

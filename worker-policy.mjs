@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { getEngine, isApi, nativeSession } from './providers.mjs';
 import { directorySummary, toolPlan } from './gemini-tools.mjs';
 
 const profiles=new Set(['standard','development','testing']);
@@ -19,7 +20,12 @@ function trustedCommand(line,profile) {
 // Settings are controlled only by the employee form. A role description,
 // document, assignment or model reply never grants a tool permission.
 export function workerPolicy(engine,data,current={}) {
-  if(engine==='deepseek') return {};
+  if(isApi(engine)) return {};
+  if(!nativeSession(engine)) {
+    const cliWorkspace=data.cliWorkspace ?? current.cliWorkspace ?? false;
+    if(typeof cliWorkspace!=='boolean' || (cliWorkspace && !getEngine(engine)?.workspace)) throw new Error('此驱动不支持该工程权限设置');
+    return {cliWorkspace};
+  }
   const timeBudget=data.timeBudget===undefined ? current.timeBudget ?? 'auto' : data.timeBudget;
   if(!budgets.has(timeBudget)) throw new Error('请选择有效的执行时限');
   // Only an explicit per-employee opt-out disables the terminal sandbox.
@@ -42,7 +48,7 @@ export function workerPolicy(engine,data,current={}) {
 }
 
 export function budgetMinutes(worker,run) {
-  if(worker.engine==='deepseek') return;
+  if(isApi(worker.engine)) return;
   if(worker.timeBudget==='long') return 60;
   if(worker.timeBudget==='standard') return 30;
   const production=['work','room-work','handoff','room-review'].includes(run.kind);

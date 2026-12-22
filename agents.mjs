@@ -4,13 +4,14 @@ import { open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import { Readable } from 'node:stream'
+import { allowedModel, engines, isApi, getEngine } from './providers.mjs'
+import { runProviderApi } from './provider-api.mjs'
+import { cliReady, runProviderCli } from './provider-cli.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { antigravityBinary, codexBinary, codexEnvironment, defaultDeepSeekModel, modelCatalog, normalizeModelSettings } from './models.mjs'
 import { runGemini } from './antigravity.mjs'
 import { VERSION } from './version.mjs'
 import { withUserRestrictions } from './worker-policy.mjs'
-import { deepSeekDefaults, requestDeepSeek } from './deepseek.mjs'
 import { elapsed, firstTokenMs } from './run-timing.mjs'
 import { closeCodex } from './meeting-sessions.mjs'
 import { unityBuildTool } from './unity-tool.mjs'
@@ -33,85 +34,15 @@ function cliAvailable(binary) {
 }
 
 export function agentAvailability() {
-  return {
-    codex: cliAvailable(codexBinary()),
-    gemini: cliAvailable(antigravityBinary()),
-    deepseek: Boolean(process.env.DEEPSEEK_API_KEY?.trim()),
-    model: defaultDeepSeekModel()
+  const ready = {model:defaultDeepSeekModel()}
+  for (const driver of engines()) {
+    const {engine} = driver
+    if (engine === 'codex') ready[engine] = cliAvailable(codexBinary())
+    else if (engine === 'gemini') ready[engine] = cliAvailable(antigravityBinary())
+    else if (driver.mode === 'cli') ready[engine] = cliReady(engine)
+    else ready[engine] = Boolean(driver.keyOptional || (driver.baseUrl && process.env[driver.env+'_API_KEY']?.trim()))
   }
-}
-
-async function streamedReply(response, onDelta) {
-  if (!response.body) throw new Error('DeepSeek 没有返回数据。')
-  const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity })
-  let data = [], text = '', reason = null, model, usage
-  async function consume() {
-    if (!data.length) return
-    const message = data.join('\n')
-    data = []
-    if (message === '[DONE]') return
-    const event = JSON.parse(message)
-    if (event.error) throw new Error('DeepSeek 流式请求失败，请稍后重试。')
-    const choice = event.choices?.[0]
-    if (choice?.delta?.content) {
-      text += choice.delta.content
-      await onDelta(choice.delta.content)
-    }
-    if (choice?.finish_reason) reason = choice.finish_reason
-    if (event.model) model = event.model
-    // A compatible gateway may send usage in a separate, choice-less SSE
-    // frame after finish_reason. Never add up intermediate chunk snapshots.
-    if (reason && event.usage) usage = event.usage
-  }
-  for await (const line of lines) {
-    if (line === '') await consume()
-    else if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
-  }
-  await consume()
-  if (!reason) throw new Error('DeepSeek 回复途中断开，请重试。')
-  return { choices: [{ finish_reason: reason, message: { content: text } }], model, usage }
-}
-
-function deepSeekUsage({ usage, model }) {
-  if (!usage) return
-  const { prompt_tokens: input_tokens, completion_tokens: output_tokens, total_tokens } = usage
-  const count = n => Number.isSafeInteger(n) && n >= 0
-  if (![input_tokens, output_tokens, total_tokens].every(count) || total_tokens !== input_tokens + output_tokens) return
-  const result = { input_tokens, output_tokens, total_tokens }
-  const cached = usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens
-  const reasoning = usage.completion_tokens_details?.reasoning_tokens
-  if (count(cached) && cached <= input_tokens) result.cached_input_tokens = cached
-  if (count(reasoning) && reasoning <= output_tokens) result.reasoning_output_tokens = reasoning
-  if (typeof model === 'string' && /^[\w./:-]{1,160}$/.test(model)) result.model = model
-  return result
-}
-
-async function runDeepSeek({ prompt, signal, onEvent, onDelta, model, reasoningEffort, deepseekConfig }) {
-  const config = deepseekConfig || { ...deepSeekDefaults(), apiKey: process.env.DEEPSEEK_API_KEY?.trim() }
-  await onEvent('正在请求 DeepSeek API')
-  const response = await requestDeepSeek(config, '/chat/completions', {
-    signal, body: {
-      model: model || defaultDeepSeekModel(),
-      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-      ...(config.maxTokens ? { max_tokens: config.maxTokens } : {}),
-      messages: [{ role: 'user', content: prompt }],
-      ...(onDelta ? { stream: true } : {}),
-      // Leave custom OpenAI-compatible gateways' request bodies unchanged.
-      ...(onDelta && /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/.test(config.baseUrl)
-        ? { stream_options: { include_usage: true } } : {})
-    }
-  })
-  const streaming = onDelta && response.headers.get('content-type')?.includes('text/event-stream')
-  const reply = streaming ? await streamedReply(response, onDelta) : await response.json()
-  const choice = reply.choices?.[0]
-  if (choice?.finish_reason && choice.finish_reason !== 'stop') {
-    throw new Error('DeepSeek 回复未完成（' + choice.finish_reason + '），可调整任务后重试。')
-  }
-  const text = choice?.message?.content?.trim()
-  if (!text) throw new Error('DeepSeek 没有返回文字。')
-  if (onDelta && !streaming) await onDelta(text)
-  const modelUsage = deepSeekUsage(reply)
-  return modelUsage ? { text, modelUsage } : { text }
+  return ready
 }
 
 // A process owns one subscribed thread. Between turns detach every
@@ -368,6 +299,7 @@ async function codexTurnSettings(client, directory, threadId, settings) {
       cursor = page.nextCursor
     } while (cursor)
   }
+  if (model && !allowedModel(model)) throw new Error('当前 CLI 默认模型不可用，请指定受支持的模型。')
   if (reasoningEffort && option && !option.efforts.some(e => e.id === reasoningEffort)) throw new Error('当前 CLI 默认模型不支持所选推理强度')
   if (!reasoningEffort) {
     const inherited = config.model_reasoning_effort
@@ -672,7 +604,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   }
 }
 
-export async function runAgent({ engine, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onHealthProbe, onTiming, unityBuild }) {
+export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onHealthProbe, onTiming, unityBuild }) {
   signal.throwIfAborted()
   if (!prompt?.trim()) throw new Error('任务内容不能为空。')
   const settings = model !== undefined || reasoningEffort !== undefined ? normalizeModelSettings(engine, { model, reasoningEffort }) : undefined
@@ -691,6 +623,11 @@ export async function runAgent({ engine, workerId, threadId, cwd, prompt, onStee
     }
   }
   if (outputSchema) throw new Error('结构化输出需要 Codex CLI 或 Antigravity CLI。')
-  if (engine === 'deepseek' && !art) return runDeepSeek({ prompt, signal, onEvent, onDelta, deepseekConfig, ...settings })
+  const request={engine,prompt,signal,onEvent,onDelta,...settings}
+  if (!art && isApi(engine)) return runProviderApi({...request,deepseekConfig})
+  if (!art && getEngine(engine)?.mode==='cli') {
+    return runProviderCli({...request,cwd,onActivity,onHealthProbe,managedTimeout,readOnly,
+      cliWorkspace:cliWorkspace && !readOnly && getEngine(engine).workspace})
+  }
   throw new Error(art ? '美术工位需要使用 Codex CLI。' : '不支持此员工引擎。')
 }
