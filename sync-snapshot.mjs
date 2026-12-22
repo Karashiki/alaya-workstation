@@ -203,9 +203,9 @@ const references = new Map();
 for (const [collection,names] of Object.entries({
   projects:['projectId'],
   workers:['workerId','ownerId','artistId','plannerId','fromId','toId','requesterId','workerIds',
-    'reviewerIds','hostId','pmId','transferredFrom'],
-  tasks:['taskId','focusId','taskIds','parentId'],
-  meetings:['meetingId','roomId','meetingIds'],
+    'reviewerIds','hostId','pmId','transferredFrom','memberIds','originWorkerId'],
+  tasks:['taskId','focusId','taskIds','parentId','originTaskId'],
+  meetings:['meetingId','roomId','meetingIds','convertedRoomId'],
   runs:['runId','activeRunIds','stoppingIds','runIds','handoffIds','currentRunId','artRunId',
     'retriedBy','replaces','replacementId','adjustmentId'],
   messages:['messageId','quoteId'],
@@ -396,6 +396,7 @@ function scanProject(store,projectId,destination,metadata) {
     // old projects interoperable and compare old digests with their original envelope.
     if(records.records.workers.some(w=>!w.dismissedAt && (!['codex','gemini','deepseek'].includes(w.engine) ||
       w.engine==='gemini' && w.model==='gemini-helium'))) metadata.minimumStudioVersion='0.2.2';
+    if(records.records.projects.some(p=>p.taskTree)||records.records.meetings.some(m=>m.memberIds)) metadata.minimumStudioVersion='0.3.0';
   }
   return runFileJob({projectId,metadata,records,workspace:store.projectDir(projectId),
     destination,blobDirectory:destination && store.transfer.blobs()}).then(result=>({...result,metadata}));

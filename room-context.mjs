@@ -74,7 +74,7 @@ function visibleFiles(room,records) {
   const superseded=new Set((room.entries || []).filter(e=>e.superseded && e.runId).map(e=>e.runId));
   return records.filter(a=>a.projectId===room.projectId && !a.deleted &&
     (attached.has(a.id) || !superseded.has(a.runId) &&
-      (a.taskId===room.taskId || !room.parentId && (a.resourcePath || a.deliveryPath))));
+      (a.taskId===room.taskId || !room.memberIds && !room.parentId && (a.resourcePath || a.deliveryPath))));
 }
 const groupOf=(room,a)=>a.taskId===room.taskId?a.workerId:'external';
 const fileRow=a=>[a.id,passiveText(a.name),a.kind];
@@ -264,6 +264,7 @@ export function coordinationInput(room,roster,host,records,queries=[],{allowLook
     lookup?'batches 按员工列出近期 [批次,可见文件数,常见扩展名]。query 开头可组合 @batch=1 @dir="My Art/" @ext=png @kind=image，空格后可加关键词。批次 1 是各员工最近一次有可见产出的回报，2 是上一次，省略批次可查全部。每页最多 24 条。':'',
     lookup?'仅在缺少所需文件 ID 时可返回 action="lookup"，不派工、不验收，三个数组均留空，另填 lookup={"group":"员工 ID 或 external","query":"文件名、ID 或类型片段","offset":0}。空字符串不限，翻页用 next。还有 '+remaining+' 次检索。其他行动填 lookup={"group":"","query":"","offset":0}。禁止猜测 ID。':
       compact?'本轮无法继续检索。若文件 ID 仍不清楚，请用 ask 请求确认。':'',
+    room.memberIds?'仅向本轮可用员工名单内的成员派工、审阅，不得沿用已离开的成员。请把任务已有文件按 ID 交给需要的成员。':'',
     room.assistance?'本次仅协调协助事项，不得改派主任务、扩大范围或派回原负责人 '+room.requesterId+'。':'',
     room.inputIds?.length?'负责人发言中的 artifactIds 是该条消息的附件，请将所需附件按原 ID 交给对应员工。':'',
     '可用员工：'+staffList(roster),

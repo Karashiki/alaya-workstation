@@ -404,3 +404,171 @@ test('协助审批不能重复打开另一场会议，取消未执行的协助�
   assert.throws(()=>ctx.act('meeting.say',{meetingId:ctx.rows('meetings')[0].id,text:'重启'}));
 });
 
+
+test('任务成员决定路由，单人直发、多人仅向名单分配，移除和归档保留交付',async t=>{
+  const ctx=fixture(t,async ({prompt})=>{
+    if(prompt.includes('可用员工：')) {
+      if(ctx.calls.length>4) return {text:JSON.stringify({title:'联合任务',summary:'等待',action:'ask'})};
+      assert.ok(prompt.includes(ctx.w.id));
+      return {text:JSON.stringify({title:'联合任务',summary:'分工',action:'dispatch',assignments:[{workerId:ctx.w.id,kind:'work',instruction:'补充资料',artifactIds:[]}],reviewerIds:[],artifactIds:[]})};
+    }
+    return {text:'成果'};
+  });
+  const {act,w,pm,planner,project,done,get,rows}=ctx;
+  const m=act('meeting.open',{projectId:project.id,text:'目标',memberIds:[w.id]});
+  const read=()=>get('meetings',m.id);
+  const members=ids=>act('task.members',{meetingId:m.id,revision:read().revision,memberIds:ids});
+  await done();
+  assert.equal(read().status,'review');
+  assert.deepEqual(rows('runs').map(r=>r.workerId),[w.id]);
+  assert.throws(()=>members([w.id,w.id]));
+  members([]);
+  assert.throws(()=>act('meeting.say',{meetingId:m.id,text:'等等'}));
+  assert.throws(()=>members([pm.id]),/PM 常驻/);
+  assert.throws(()=>members([pm.id,w.id]),/PM 常驻/);
+  members([w.id]);
+  act('meeting.say',{meetingId:m.id,text:'继续做'});
+  await done();
+  assert.equal(rows('runs').at(-1).kind,'room-work');
+  act('meeting.accept',{meetingId:m.id,revision:read().revision});
+  act('task.reopen',{meetingId:m.id,revision:read().revision});
+  members([w.id,planner.id]);
+  act('meeting.say',{meetingId:m.id,text:'两个人继续'});
+  await wait(()=>rows('runs').length>=4);
+  assert.equal(rows('runs')[2].workerId,pm.id);
+  assert.equal(rows('runs')[2].kind,'room-coordinate');
+  assert.equal(rows('runs')[3].workerId,w.id);
+});
+test('历史聊天按需接续，不调模型、不重复导入，旧消息仍在',async t=>{
+  const {chat,act,done,w,rows}=fixture(t);
+  await chat('你好',{mode:'chat'});await done();
+  const task=chat('做一份清单',{mode:'new'});await done();
+  for(const ref of [{workerId:w.id},{taskId:task.taskId}]){
+    const room=act('task.importHistory',ref);
+    assert.equal(room.entries.length,2);
+    assert.deepEqual(room.memberIds,[w.id]);
+    assert.equal(act('task.importHistory',ref).id,room.id);
+  }
+  assert.equal(rows('runs').length,2);
+  assert.equal(rows('messages').length,4);
+});
+
+test('单人任务可在 PM 离线时执行，多人仍需可用 PM',async t=>{
+  const {project,ready,w,planner,act,done,rows}=fixture(t);
+  ready.codex=false;
+  const args={projectId:project.id,text:'整理清单'};
+  act('meeting.open',{...args,memberIds:[planner.id]});
+  await done();
+  assert.equal(rows('meetings')[0].status,'review');
+  assert.throws(()=>act('meeting.open',{...args,memberIds:[planner.id,w.id]}),/项目经理/);
+  assert.equal(rows('runs').length,1);
+});
+
+test('原协助会议合并工位文件，加入第二人后原员工也可接单',async t=>{
+  let plans=0;
+  const ctx=fixture(t,async({outputSchema,cwd})=>{
+    if(outputSchema?.properties?.action) {
+      plans++;
+      return {text:JSON.stringify({title:'UI',summary:'等待',action:plans===2?'dispatch':'ask',
+        assignments:plans===2?[{workerId:ctx.w.id,kind:'work',instruction:'核对参考',artifactIds:[ctx.rows('artifacts')[0].id]}]:[]})};
+    }
+    if(!plans) writeFileSync(join(cwd,'style.txt'),'A+C');
+    return {text:plans?'已核对':'已完成<support-request>设计 UI</support-request>'};
+  });
+  const {chat,done,act,get,w,planner,rows}=ctx;
+  const r=chat('制作风格稿',{mode:'new'});
+  await done();
+  act('approval.resolve',{approvalId:rows('approvals')[0].id,approved:true});
+  await done();
+  const old=rows('meetings')[0];
+  const room=act('task.importHistory',{taskId:r.taskId});
+  assert.equal(room.id,old.id);
+  assert.equal(room.inputIds.length,1);
+  assert.equal(room.assistance,false);
+  assert.equal(get('tasks',r.taskId).convertedRoomId,room.id);
+  act('task.members',{meetingId:room.id,revision:room.revision,memberIds:[w.id,planner.id]});
+  act('meeting.say',{meetingId:room.id,text:'请核对风格'});
+  await done();
+  assert.equal(rows('meetings').length,1);
+  assert.equal(rows('runs').find(r=>r.kind==='room-work')?.workerId,w.id);
+  assert.ok(ctx.calls[2].prompt.includes('style.txt'));
+});
+
+test('单人执行中换人并追加，原员工收尾后由新成员单独接续',async t=>{
+  const gate=Promise.withResolvers();
+  const ctx=fixture(t,async (_,n)=>{if(n===1)await gate.promise;return {text:'交付'}});
+  const {project,planner,w,act,done,rows,calls}=ctx;
+  const m=act('meeting.open',{projectId:project.id,text:'初稿',memberIds:[w.id]});
+  await wait(()=>calls.length);
+  try {
+    act('task.members',{meetingId:m.id,memberIds:[planner.id],revision:m.revision});
+    assert.throws(()=>act('meeting.say',{meetingId:m.id,text:'旧消息',revision:m.revision}),/更新/);
+    act('meeting.say',{meetingId:m.id,text:'补充检查'});
+  } finally { gate.resolve(); }
+  await done();
+  assert.deepEqual(rows('runs').map(r=>r.workerId),[w.id,planner.id]);
+  assert.match(calls[1].prompt,/补充检查/);
+  assert.equal(rows('meetings')[0].status,'review');
+});
+
+test('移除唯一执行人并停止分工，任务保留历史而不安排 PM',async t=>{
+  const ctx=fixture(t,async({signal})=>{
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    signal.throwIfAborted();
+  });
+  const {project,w,act,calls,done,rows}=ctx;
+  const m=act('meeting.open',{projectId:project.id,text:'保留目标',memberIds:[w.id]});
+  await wait(()=>calls.length);
+  act('task.members',{meetingId:m.id,revision:m.revision,memberIds:[],stopId:w.id});
+  await done();
+  const room=rows('meetings')[0];
+  assert.equal(room.status,'clarify');
+  assert.deepEqual(room.activeRunIds,[]);
+  assert.equal(room.entries[0].text,'保留目标');
+  assert.equal(calls.length,1);
+});
+
+test('PM 不能把工作交给任务名单外的项目员工',async t=>{
+  const ctx=fixture(t,async()=>({text:JSON.stringify({title:'核对',summary:'分配',action:'dispatch',
+    assignments:[{workerId:ctx.planner.id,kind:'work',instruction:'越界分工',artifactIds:[]}]})}));
+  const {project,w,act,done,rows}=ctx;
+  const second=act('worker.create',{projectId:project.id,name:'测试',role:'检查',engine:'codex'});
+  act('meeting.open',{projectId:project.id,text:'核对',memberIds:[w.id,second.id]});
+  await done();
+  assert.equal(rows('meetings')[0].status,'failed');
+  assert.ok(rows('runs').every(r=>r.roomRole==='coordinator'));
+});
+
+test('项目任务树支持嵌套、排序、归档、恢复与旧记录接续，拒绝循环和跨项目引用',async t=>{
+  const ctx=fixture(t);
+  const {project,w,pm,act,get,chat,done,rows}=ctx;
+  const projectId=project.id;
+  const tree=()=>get('projects',projectId).taskTree||{revision:0,nodes:[]};
+  const edit=(op,fields={})=>act('task.tree',{op,projectId,revision:tree().revision,...fields});
+  const task=chat('美术整理',{mode:'new'});
+  await done();
+  const key='desk-'+task.taskId;
+  const parent=edit('create',{name:'美术'}).key;
+  const child=edit('create',{parent,name:'场景'}).key;
+  assert.throws(()=>edit('move',{key:parent,parent:child}),/子分组/);
+  assert.throws(()=>edit('move',{key,parent:'missing'}),/不存在/);
+  assert.throws(()=>edit('move',{key,revision:0}),/已更新/);
+  const other=act('project.create',{name:'其他',pm:{name:'PM',engine:'codex'}});
+  assert.throws(()=>act('task.tree',{projectId:other.id,op:'archive',key,revision:0}),/当前项目/);
+  edit('move',{key,parent:child});
+  const room=act('task.importHistory',{taskId:task.taskId});
+  assert.equal(room.treeKey,key);
+  const otherRoom=act('meeting.open',{projectId,text:'界面',memberIds:[w.id]});
+  await done();
+  edit('move',{key:otherRoom.id,parent:child,anchor:key});
+  assert.deepEqual(tree().nodes.filter(n=>n.parent===child).map(n=>n.key),[otherRoom.id,key]);
+  edit('archive',{key});
+  assert.throws(()=>edit('remove',{key:child}),/移出/);
+  await ctx.restart();
+  assert.ok(get('tasks',room.taskId).archivedAt);
+  edit('restore',{key});
+  assert.equal(tree().nodes.find(n=>n.key===key).parent,child);
+  assert.equal(get('meetings',room.id).status,'clarify');
+  assert.equal(rows('runs').length,2);
+  assert.throws(()=>act('meeting.open',{projectId,text:'错误',memberIds:[pm.id]}),/PM 常驻/);
+});

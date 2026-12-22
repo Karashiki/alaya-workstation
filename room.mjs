@@ -61,10 +61,68 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
   function getRoom(id) {
     const room=row('meetings',id);
     if(room.mode!=='collaboration') throw invalid('此操作仅适用于协作会议',409);
-    return room;
+    return normalizeRoster(room);
+  }
+  // The PM is an implicit project role. Earlier previews also saved it as a worker.
+  function normalizeRoster(room) {
+    const pm=row('projects',room.projectId).pmId;
+    return room.memberIds?.includes(pm)?{...room,memberIds:room.memberIds.filter(id=>id!==pm)}:room;
   }
   function staff(room,ready=availability()) {
-    return workers(room.projectId).filter(w=>isAvailable(w,ready));
+    return workers(room.projectId).filter(w=>isAvailable(w,ready) && (!room.memberIds || (room.memberIds.includes(w.id) && w.id!==row('projects',room.projectId).pmId)));
+  }
+  function manager(room,ready=availability()) {
+    return workers(room.projectId).find(w=>w.id===row('projects',room.projectId).pmId && isAvailable(w,ready));
+  }
+  function validate(projectId,ids) {
+    if(Array.isArray(ids)&&ids.includes(row('projects',projectId).pmId)) throw invalid('PM 常驻任务，不能作为执行员工添加或移除');
+    if(!Array.isArray(ids)||new Set(ids).size!==ids.length||ids.some(id=>!workers(projectId).some(w=>w.id===id)))
+      throw invalid('请选择当前项目在岗成员');
+  }
+  function setMembers(id,revision,ids,stopId) {
+    const room=getRoom(id);
+    validate(room.projectId,ids);
+    if(stopId && stopId===row('projects',room.projectId).pmId) throw invalid('不能移除常驻 PM');
+    if(room.revision!==revision || room.status==='completed' || room.adjustmentId || room.stoppingIds?.length ||
+      room.needsCheck || room.parentId) throw invalid('请先核对任务状态，再调整成员',409);
+    const busy=room.activeRunIds.map(k=>row('runs',k)).filter(r=>active.has(r.status));
+    if(busy.length && !room.memberIds) throw invalid('请等待旧会议完成本轮',409);
+    const stop=busy.filter(r=>r.roomRole==='worker' && !ids.includes(r.workerId) && (r.workerId===stopId || r.status==='queued'));
+    const stoppingIds=stop.filter(r=>supersede(r)).map(r=>r.id);
+    const fields={memberIds:ids,revision:revision+1,stoppingIds,
+      entries:[...room.entries,entry('system',ids.length?'任务成员更新为 '+ids.map(k=>row('workers',k).name).join('、'):'已移除所有成员，任务暂停。')],
+      pendingCoordination:false,coordinationError:null,
+      reviewerIds:room.reviewerIds.filter(k=>ids.includes(k)),
+      reviews:Object.fromEntries(Object.entries(room.reviews).filter(([k])=>ids.includes(k)))};
+    if(busy.length) return remaining(patch(room,{...fields,rosterChanged:true,interruptedWork:room.interruptedWork||!!stop.length}));
+    return saveStatus(room,ids.length && room.status==='review'?'review':'clarify',
+      {...fields,activeRunIds:[],rosterChanged:false,singleRound:false});
+  }
+  function reopen(id,revision){
+    const room=getRoom(id);
+    if(room.revision!==revision || room.status!=='completed' || room.parentId) throw invalid('任务状态已变化',409);
+    store.patch('tasks',room.taskId,{archivedAt:null});
+    return saveStatus(room,'clarify',{revision:revision+1,entries:[...room.entries,entry('system','已继续任务。')]});
+  }
+  function single(room,worker){
+    if(!worker) throw invalid('该成员暂时不可用，请检查连接或调整成员',409);
+    const requests=room.entries.filter(e=>e.pending);
+    if(!requests.length) requests.push(room.entries.findLast(e=>e.role==='user'));
+    const instruction=requests.map(e=>e.text).join('\n');
+    const inputs=[...new Set(requests.flatMap(e=>e.artifactIds||[]))];
+    const recent=room.entries.findLast(e=>!e.superseded && e.role==='worker' && e.artifactIds?.length);
+    const refs=[...(room.candidateIds||[]),...(recent?.artifactIds||[]),...(room.inputIds||[])];
+    for(const id of refs) {
+      const a=row('artifacts',id);
+      if(!a.deleted && !inputs.includes(id) && inputs.length<maxHandoffFiles &&
+        (workspaceEnabled(worker)||(['text','html'].includes(a.kind)&&a.size<=64000))) inputs.push(id);
+    }
+    selectedArtifacts(room,inputs,worker);
+    const next=patch(room,{entries:acknowledged(room.entries),singleRound:true});
+    const prompt=workerPrompt(next,worker,'room-work',instruction,inputs,{shared:usesShared(worker)});
+    const run=addRun(next,worker,'room-work',prompt,instruction,inputs,null,false,{directMember:true,source:'user'});
+    return saveStatus(next,'working',{workerIds:[...new Set([...room.workerIds,worker.id])],
+      runIds:[...room.runIds,run.id],activeRunIds:[run.id]});
   }
   const usesShared=w=>row('projects',w.projectId).settings?.sharedWorkspace===true;
   const visualThread=(room,w)=>room.threads[meetingThreadKey({workerId:w.id,visualReview:true,shared:usesShared(w)})];
@@ -110,10 +168,13 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     return {prompt,fields,session:{threads,hostId:host.id,hostPromptChars:chars+prompt.length}};
   }
   function coordinate(room,ready,queries=[]) {
+    room=normalizeRoster(room);
     if(!queries.length && room.waves>=maxWaves) return saveStatus(room,'clarify',{activeRunIds:[],entries:[...room.entries,
       entry('system','本轮协作已达到执行轮次上限。可以说明还需修改哪一点，或要求整理当前成果。')]});
     const roster=staff(room,ready);
-    const host=roster.find(w=>w.id===row('projects',room.projectId).pmId);
+    if(room.memberIds?.length===1) return single(room,roster[0]);
+    if(room.memberIds && !room.memberIds.length) throw invalid('请添加任务成员');
+    const host=manager(room,ready);
     if(!host) throw invalid('项目里暂时没有可用的员工驱动',409);
     const {prompt,fields,session}=hostInput(room,roster,host,queries);
     const brief=queries.length?'检索会议文件并继续协调':'根据会议发言安排下一步';
@@ -133,13 +194,14 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       run.catalogQueries,{allowLookup:!!run.catalogLookup});
     return prompt+(run.hostRetryNote || '');
   }
-  function open(projectId,request,link={}) {
+  function open(projectId,request,link={},draft=false) {
+    if(Object.hasOwn(link,'memberIds')) validate(projectId,link.memberIds);
     row('projects',projectId);
     const task=store.add('tasks',{projectId,title:request.slice(0,64),brief:request,workflow:'meeting',items:[],status:'running'});
     const room=store.add('meetings',{...link,mode:'collaboration',projectId,title:task.title,status:'planning',revision:1,taskId:task.id,
       entries:[entry('user',request,{artifactIds:link.inputIds || []})],resultArtifactIds:[],runIds:[],activeRunIds:[],workerIds:[],reviewerIds:[],reviews:{},threads:{},waves:0});
     store.patch('tasks',task.id,{roomId:room.id});
-    return coordinate(room);
+    return draft?saveStatus(room,'clarify'):coordinate(room);
   }
   function progress(room,request) {
     const runs=room.runIds.map(id=>row('runs',id)).filter(r=>!r.superseded);
@@ -171,7 +233,13 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const room=getRoom(id);
     if(room.status==='completed') throw invalid('本次会议已经验收',409);
     if(!artifactIds.length && /^(?:请问|请|帮我)?(?:现在|目前|当前|会议|项目|工作)?(?:查看进度|查询进度|进度如何|进度怎么样了?|进展如何|进展怎么样了?|做到哪了|进度|完成了吗|做好了吗)[?？。！!]*$/.test(request)) return progress(room,request);
-    return revise(room,[...room.entries,entry('user',request,{artifactIds,pending:true})]);
+    if(room.memberIds && !room.memberIds.length) throw invalid('请先添加成员');
+    if(room.memberIds && room.stoppingIds?.length) throw invalid('正在停止已移除成员的分工，请稍后发送',409);
+    const entries=[...room.entries,entry('user',request,{artifactIds,pending:true})];
+    if((room.singleRound || room.rosterChanged) && room.activeRunIds.some(k=>active.has(row('runs',k).status))) {
+      return patch(room,{entries,followUp:true});
+    }
+    return revise(room,entries);
   }
   function checkRevision(room,revision) {
     if(room.revision!==revision || !['working','failed'].includes(room.status) ||
@@ -201,13 +269,13 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     // still busy. Their part of this wave can still be revised immediately.
     const inWave=room.status==='working' && (prior || previous.some(r=>active.has(r.status)));
     const candidates=inWave ? jobs : [];
-    const fields={entries,inputIds,revision:room.revision+1,waves:0,resultArtifactIds:[],
+    const fields={entries,inputIds,singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false,revision:room.revision+1,waves:0,resultArtifactIds:[],
       ...(room.resultArtifactIds?.length?{candidateIds:room.resultArtifactIds}:{}),
       pendingCoordination:false,coordinationError:null,adjustmentId:null};
     if(candidates.length) {
       const next=saveStatus(room,'working',fields);
       const roster=staff(next);
-      const host=roster.find(w=>w.id===row('projects',room.projectId).pmId);
+      const host=manager(next);
       if(!host) throw invalid('项目经理暂时不可用',409);
       const prompt=adjustmentPrompt(next,candidates,roster,store.rows('artifacts'));
       const check=addRun(next,host,'room-coordinate',prompt,'判断追加要求影响的分工',[],null,false,
@@ -276,7 +344,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     if(!Array.isArray(ids) || ids.some(id=>typeof id!=='string')) throw new Error('交接文件列表无效');
     for(const id of ids) {
       const a=row('artifacts',id);
-      if(a.taskId!==room.taskId && !room.inputIds?.includes(id) && (room.parentId || !a.resourcePath && !a.deliveryPath)) throw new Error('交接文件超出本次授权范围');
+      if(a.taskId!==room.taskId && !room.inputIds?.includes(id) && (room.memberIds || room.parentId || !a.resourcePath && !a.deliveryPath)) throw new Error('交接文件超出本次授权范围');
       if(a.taskId===room.taskId && !room.inputIds?.includes(id) &&
         room.entries.some(e=>e.superseded && e.runId===a.runId)) throw new Error('交接版本已被新要求替代，请选择当前版本');
       if(a.projectId!==room.projectId || a.deleted) throw new Error('交接文件不在当前项目或版本已删除');
@@ -481,6 +549,19 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     if(room.needsCheck) return saveStatus(room,'clarify',{activeRunIds:[],entries:[...room.entries,
       entry('system','部分变更需要核查，请确认文件和执行记录后说明下一步。')]});
     if(runs.some(r=>r.roomRevision===room.revision && failed.has(r.status))) return saveStatus(room,'failed');
+    if(room.singleRound || room.rosterChanged) {
+      const outputs=room.entries.filter(e=>e.role==='worker' && !e.superseded && room.activeRunIds.includes(e.runId));
+      const resultArtifactIds=[...new Set(outputs.flatMap(e=>e.artifactIds))];
+      const complete=room.singleRound && outputs.length && room.memberIds.length && !room.interruptedWork;
+      const next=saveStatus(room,complete?'review':'clarify',{activeRunIds:[],resultArtifactIds,
+        singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false});
+      if(room.followUp && room.memberIds.length) {
+        const pending=room.entries.filter(e=>e.pending);
+        return saveStatus(next,'planning',{pendingCoordination:true,revision:next.revision+1,waves:0,
+          candidateIds:resultArtifactIds,resultArtifactIds:[],inputIds:[...new Set([...room.inputIds,...pending.flatMap(e=>e.artifactIds)])]});
+      }
+      return next;
+    }
     // Only the current wave can pause the room. Let concurrent workers finish
     // and keep actionable product changes on the regular revision path.
     const reviews=new Set(runs.filter(r=>r.kind==='room-review' && r.roomRevision===room.revision).map(r=>r.id));
@@ -514,6 +595,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     run=row('runs',run.id);
     let room=getRoom(run.roomId);
     if(!room.activeRunIds.includes(run.id)) return room;
+    if(run.roomRole==='coordinator' && room.rosterChanged) return remaining(room);
     if(run.roomRole==='coordinator' && run.roomRevision===room.revision) return decide(room,result,run);
     if(run.roomRole==='worker') room=writeWorkerResult(room,run,result,artifacts);
     return remaining(room);
@@ -570,7 +652,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       host.session.hostPromptChars+=prompt.length-host.prompt.length;
       if(prompt.length>host.prompt.length) host.fields.hostRetryNote=prompt.slice(host.prompt.length);
     }
-    const next=addRun(room,owner,run.kind,prompt,run.displayPrompt,run.artifactIds,run,run.visualReview,host?.fields);
+    const next=addRun(room,owner,run.kind,prompt,run.displayPrompt,run.artifactIds,run,run.visualReview,run.directMember?{directMember:true,source:'user'}:host?.fields);
     store.patch('runs',run.id,{retriedBy:next.id});
     saveStatus(room,run.roomRole==='coordinator'?'planning':'working',{
       ...host?.session,
@@ -602,6 +684,6 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const schema=run.roomRole==='coordinator'?(run.catalogLookup?lookupSchema:decisionSchema):run.kind==='room-review'?reviewSchema:undefined;
     return {threadId:room.threads[meetingThreadKey(run)],unattended:true,recoverFromTranscript:true,outputSchema:['codex','gemini'].includes(run.engine)?schema:undefined};
   }
-  return {open,say,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,options,advance,pauseCoordination,resumeCoordination,
+  return {open,say,setMembers,reopen,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,options,advance,pauseCoordination,resumeCoordination,
     isCurrent,readChanges,applyChanges};
 }

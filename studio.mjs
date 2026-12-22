@@ -8,6 +8,7 @@ import { createKnowledge } from './knowledge.mjs';
 import { createImageNotes } from './image-notes.mjs';
 import { imageInstructions, readImageDelivery } from './image-delivery.mjs';
 import { createDesks } from './desks.mjs';
+import { editTaskTree } from './task-tree.mjs';
 import { createRoomWorkflow } from './room.mjs';
 import { adjustmentSchema, passiveText } from './room-context.mjs';
 import { runClock } from './run-timing.mjs';
@@ -132,7 +133,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   }
   function dismissBlockedReason(w,{runs,approvals,meetings,tasks}) {
     if(w.dismissedAt) return '该员工已离职';
-    if(tasks.some(t=>t.ownerId===w.id && t.mode!=='managed' && ['waiting','assisting','paused'].includes(t.status))) return '请先处理该员工挂起的任务';
+    if(tasks.some(t=>!t.convertedRoomId && t.ownerId===w.id && t.mode!=='managed' && ['waiting','assisting','paused'].includes(t.status))) return '请先处理该员工挂起的任务';
     if(runs.some(r=>r.workerId===w.id && r.status==='paused')) return '请先处理该员工暂停的工作';
     if([...live.values()].some(v=>v.workerId===w.id && v.classifying)) return '员工正在识别一条消息';
     if(hasActiveRun(w.id,runs)) return '该员工有排队或执行中的工作，结束后可裁员';
@@ -233,6 +234,11 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     const pending=store.rows('runs').some(r=>r.workerId===old.id && ['room-coordinate','plan'].includes(r.kind) && (active.has(r.status)||r.status==='paused'));
     if(pending) throw new InputError('请先结束或取消排队中的 PM 协调工作，再进行交接',409);
     for(const room of store.rows('meetings').filter(m=>m.projectId===project.id && m.mode==='collaboration' && m.status!=='completed')) {
+      if(room.memberIds?.includes(id)) {
+        if(room.activeRunIds.some(k=>active.has(row('runs',k).status))||room.pendingCoordination||room.adjustmentId)
+          throw new InputError('接任者正在参与任务，请等待本轮完成后交接',409);
+        rooms.setMembers(room.id,room.revision,room.memberIds.filter(k=>k!==id && k!==old.id));
+      }
       patch('meetings',room.id,{hostId:id,threads:{...room.threads,host:null}});
     }
     for(const task of store.rows('tasks').filter(t=>t.projectId===project.id && t.mode==='managed' && t.status!=='completed')) {
@@ -846,7 +852,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       if(!room.pendingCoordination || room.status!=='planning' || room.activeRunIds.length || syncGate(room.projectId)) continue;
       try {
         store.tx(()=>{
-          const reason=blockedReason(row('projects',room.projectId),ready);
+          const reason=room.memberIds?.length===1?'':blockedReason(row('projects',room.projectId),ready);
           if(reason) throw new InputError(reason,409);
           const next=rooms.advance(room,ready);
           desk.roomProgress(next);
@@ -858,7 +864,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       }
     }
     for (const run of store.queuedRuns().filter(r=>!r.adjustment).sort((a,b)=>a.queueOrder-b.queueOrder)) {
-      if(!canDispatch(run) || blockedReason(row('projects',run.projectId),ready)) continue;
+      if(!canDispatch(run) || (!run.directMember && blockedReason(row('projects',run.projectId),ready))) continue;
       if (!slots) break;
       // Keep FIFO order for both the employee and the shared project, even
       // when an earlier step is waiting for one of those workspaces.
@@ -896,7 +902,44 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     if(['meeting.say','meeting.finalize','meeting.resumeCoordination','meeting.transfer','meeting.reassess'].includes(action)) id=row('meetings',data.meetingId).projectId;
     if(['run.retry','run.resume'].includes(action)) id=row('runs',data.runId).projectId;
     if(action==='artifact.adopt' && data.workerId) id=row('artifacts',data.artifactId).projectId;
+    if(data.meetingId && ['meeting.say','meeting.resumeCoordination'].includes(action) &&
+      row('meetings',data.meetingId).memberIds?.length<=1) return;
+    if((action==='meeting.open' && Array.isArray(data.memberIds) && data.memberIds.length===1) ||
+      (action==='run.retry' && row('runs',data.runId).directMember)) return;
     if(id) requireReady(id);
+  }
+  // Convert only on explicit continuation. Preserve the original messages,
+  // source task and snapshots, including their original IDs and timestamps.
+  function importHistory(data) {
+    const t=data.taskId?row('tasks',data.taskId):null;
+    if(t && t.workflow!=='direct') throw invalid('请选择原工位任务');
+    const w=row('workers',t?t.ownerId:data.workerId);
+    const projectId=w.projectId;
+    const existing=store.rows('meetings').find(m=>t?m.originTaskId===t.id:m.originWorkerId===w.id);
+    if(existing) return existing;
+    const linked=t?.meetingId?row('meetings',t.meetingId):null;
+    const matches=r=>t?r.taskId===t.id:r.workerId===w.id&&!r.taskId;
+    if(store.rows('runs').some(r=>(matches(r)||linked&&r.roomId===linked.id)&&(active.has(r.status)||r.status==='paused')) ||
+      store.rows('approvals').some(a=>matches(a)&&a.status==='pending') || linked?.pendingCoordination)
+      throw invalid('请先处理待审批事项或等待当前执行结束',409);
+    const title=t?.title || w.name+' · 历史对话';
+    const entries=store.rows('messages').filter(m=>matches(m)&&!m.withdrawn && m.delivery!=='withdrawn')
+      .filter(m=>!linked || m.role!=='system' || !linked.entries.some(e=>e.text===m.content))
+      .map(m=>({id:m.id,createdAt:m.createdAt,role:m.role==='assistant'?'worker':m.role,
+        workerId:m.workerId,text:m.content||'',artifactIds:m.artifactIds||[],runId:m.runId}));
+    if(!entries.length && !linked) throw invalid('没有可接续的记录');
+    const room=linked || rooms.open(projectId,title,{inputIds:[]},true);
+    if(linked && (linked.mode!=='collaboration'||linked.parentId!==t.id||linked.projectId!==projectId))
+      throw invalid('关联任务已更新',409);
+    const history=[...entries,...(linked?.entries||[])].sort((a,b)=>a.createdAt.localeCompare(b.createdAt));
+    const inputIds=[...new Set([...(room.inputIds||[]),...entries.flatMap(e=>e.artifactIds)])]
+      .filter(id=>{const a=store.get('artifacts',id);return a?.projectId===projectId&&!a.deleted;});
+    const memberIds=[...new Set([w.id,...room.workerIds])].filter(id=>id!==row('projects',projectId).pmId && workers(projectId).some(x=>x.id===id));
+    patch('tasks',room.taskId,{status:'waiting',archivedAt:null,title});
+    if(t) patch('tasks',t.id,{convertedRoomId:room.id});
+    return patch('meetings',room.id,{...(t?{originTaskId:t.id}:{originWorkerId:w.id}),title,
+      treeKey:linked?.id || (t?'desk-'+t.id:'chat-'+w.id),entries:history,inputIds,memberIds,parentId:null,assistance:false,requesterId:null,
+      threads:{},revision:room.revision+1,status:'clarify',activeRunIds:[],coordinationError:null});
   }
   function act(data,decision) {
     verifyAvailability(data);
@@ -904,12 +947,18 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     switch(data.action) {
       case 'image.annotate':
       case 'image.renameTag': return imageNotes.action(data);
-      case 'meeting.open': return rooms.open(data.projectId,line(data.text,'会议需求'),{inputIds:checkInputs(data.projectId,data.artifactIds)});
+      case 'task.tree': return editTaskTree(row('projects',data.projectId),data,store,invalid);
+      case 'task.importHistory': return importHistory(data);
+      case 'task.members': return rooms.setMembers(data.meetingId,data.revision,data.memberIds,data.stopId);
+      case 'task.reopen': return rooms.reopen(data.meetingId,data.revision);
+      case 'meeting.open': return rooms.open(data.projectId,line(data.text,'任务要求'),{inputIds:checkInputs(data.projectId,data.artifactIds),
+        ...(data.memberIds!==undefined?{memberIds:data.memberIds}:{})});
       case 'meeting.resumeCoordination':
       case 'meeting.transfer':
       case 'meeting.reassess':
       case 'meeting.say': {
         const current=row('meetings',data.meetingId);
+        if(data.revision!==undefined && current.revision!==data.revision) throw invalid('成员或任务已更新，请刷新后重试',409);
         if(current.parentId) {
           const t=row('tasks',current.parentId);
           if(t.meetingId!==current.id || (current.assistance && t.returnedRevision===current.revision)) throw new InputError('协助已交回原负责人，请在工位追加新要求',409);
@@ -1276,7 +1325,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       state.workers = state.workers.map(w=>({...w,dismissBlockedReason:dismissBlockedReason(w,staffing),
         ...(isApi(w.engine) ? {deepseek:deepseek.describe(w.id,ready,w.engine)} : {})}));
       state.projects=state.projects.map(p=>({...p,blockedReason:blockedReason(p,ready)}));
-      return {...state,...knowledge.state(),capabilities:{meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
+      return {...state,...knowledge.state(),capabilities:{taskTree:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
         projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults(),
         providers:providerCatalog(deepSeekDefaults().baseUrl)};
     },

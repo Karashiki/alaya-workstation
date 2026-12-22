@@ -75,7 +75,7 @@ const chatWindow=(()=>{
 
 const roomThread=(()=>{
   const {pageSize,update}=chatWindow;
-  const labels={user:'你',coordinator:'会议协调员',system:'系统'};
+  const labels={user:'你',coordinator:'PM',system:'系统'};
   const verdicts={pass:'审阅通过',blocked:'环境受阻，待复测',revise:'要求返修'};
   const speaker=entry=>labels[entry.role] || workerName(entry.workerId);
   let view;
@@ -91,7 +91,7 @@ const roomThread=(()=>{
       <section class="paper room-session">
         <header class="stack-head"></header>
         <div class="rt-navigation"></div>
-        <div class="room-transcript messages scroll" tabindex="0" aria-label="会议发言" data-worker="room.${e(m.id)}">
+        <div class="room-transcript messages scroll" tabindex="0" aria-label="任务记录" data-worker="room.${e(m.id)}">
           <div class="rt-entries"></div><div class="rt-end"></div>
         </div>
         <div class="rt-input"></div>
@@ -111,7 +111,7 @@ const roomThread=(()=>{
     const usage=['review','completed'].includes(m.status)?button('room-usage','生成用量报告',m.id,'small usage-trigger','aria-haspopup="dialog"'):'';
     const progress=m.status!=='completed' && !returnedToOwner(m) && !byId('projects',projectId)?.blockedReason
       ?button('room-progress','查看进度',m.id,'small','title="查询当前执行记录，不调用模型，也不会发送草稿"'):'';
-    return `<h2>${e(m.title)}</h2><div class="actions room-tools">${progress}${usage}${badge(m.status)}</div>`;
+    return `<h2>${e(m.title)}</h2><div class="actions room-tools">${progress}${usage}${taskTree.archiveButton(m)}${badge(executionMembers(m)?.length===0 && m.status!=='completed'?'paused':m.status)}</div>`;
   }
   function navigation() {
     const {start,end,m}=view;
@@ -136,10 +136,14 @@ const roomThread=(()=>{
   function message(m,entry,retry) {
     const name=speaker(entry);
     const status=entry.superseded?'已替换':verdicts[entry.verdict];
-    const pending=entry.pending?`<div class="actions room-pending"><small role="status">已收到 · ${m.adjustmentId?'正在判断影响':'等待主持人处理'}</small>
-      ${retry?button('room-reassess','重新处理',m.id,'small',`data-revision="${e(m.revision)}" title="重新处理会议中待处理的追加要求"`):''}</div>`:'';
+    const pending=entry.pending?`<div class="actions room-pending"><small role="status">已收到 · ${m.adjustmentId?'正在判断影响':'等待本轮结束或协调处理'}</small>
+      ${retry?button('room-reassess','重新处理',m.id,'small',`data-revision="${e(m.revision)}" title="重新处理任务中待处理的追加要求"`):''}</div>`:'';
     const old=view.records.get(entry.id);
-    const files=roomLists.files(m,entry,'received')+roomLists.files(m,entry,'sent');
+    const images=(entry.artifactIds||[]).slice(0,4).map(id=>byId('artifacts',id))
+      .filter(a=>a?.projectId===projectId && a.kind==='image' && !a.deleted);
+    const previews=images.length>1?'<div class="task-images">'+images.map(a=>
+      '<button type="button" data-action="file" data-id="'+e(a.id)+'"><img loading="lazy" src="'+e(fileUrl(a.id))+'" alt="'+e(fileName(a))+'"></button>').join('')+'</div>':'';
+    const files=previews+roomLists.files(m,entry,'received')+roomLists.files(m,entry,'sent');
     const title=name+(status?' · '+status:'');
     if(old && old.text===entry.text && old.title===title && old.files===files && old.pending===pending &&
        old.role===entry.role && old.createdAt===entry.createdAt) return old;
@@ -274,7 +278,7 @@ const roomThread=(()=>{
       case 'rt-steps':showSteps();break;
       case 'rt-steps-page':showSteps(Number(id));break;
       case 'rt-search':
-        modal('查找会议记录','<input type="search" id="rt-query" aria-label="搜索发言人或内容" placeholder="搜索发言人或内容"><div id="rt-hits"></div>');
+        modal('查找任务记录','<input type="search" id="rt-query" aria-label="搜索发言人或内容" placeholder="搜索发言人或内容"><div id="rt-hits"></div>');
         $('#rt-query').addEventListener('input',()=>searchPage());
         $('#rt-query').focus();
         searchPage();

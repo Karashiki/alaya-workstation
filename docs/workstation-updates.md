@@ -6,13 +6,13 @@
 
 | 场景 | 使用位置 | 操作 |
 | --- | --- | --- |
-| 首次安装 Alaya | [Alaya-Windows-0.2.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.2.2/Alaya-Windows-0.2.2.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
-| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.2.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.2.2/Alaya-Update-Windows-0.2.2.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
+| 首次安装 Alaya | [Alaya-Windows-0.3.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Windows-0.3.0.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
+| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.3.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Update-Windows-0.3.0.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
 | 将 Alaya 0.2.1 及以后的安装版升级到更高版本 | 工作站设置 | 检查发行记录、确认下载并安装，重启后核对版本 |
 | 更新带 `.git` 的开发目录 | 工作站设置 | 检查当前分支的上游，核对提交，确认「拉取更新」后自动快进并重启 |
 | 交接某个项目 | 顶部「项目同步」 | 用独立的项目仓库和配对密钥，详情见 [README](../README.md#两台工作站交接同一项目) |
 
-**0.2.0 只能读取私有程序仓库，无法从已公开的官方源发现 0.2.2。** 请在每台旧设备手动原址更新一次。使用原 Windows 账号、安装目录和数据目录，保留 `.env`、项目文件、配对密钥及模型登录。更新后在原目录启动，按 Ctrl+F5 刷新，核对页面显示 Alaya 0.2.2 和原有项目。
+**0.2.0 只能读取私有程序仓库，无法从已公开的官方源发现 0.3.0。** 请在每台旧设备手动原址更新一次。使用原 Windows 账号、安装目录和数据目录，保留 `.env`、项目文件、配对密钥及模型登录。更新后在原目录启动，按 Ctrl+F5 刷新，核对页面显示 Alaya 0.3.0 和原有项目。
 
 ## Git 开发版更新
 
@@ -64,7 +64,7 @@
 
 ## 交接兼容性
 
-工作站的版本来自 `package.json`。交接兼容条件在 `version.mjs` 中维护。0.2.2 沿用交接协议 1、数据格式 1。使用新增驱动或 Gemini Helium 的在岗员工需要 0.2.2 或更高版本接管。其他项目的最低兼容工作站仍为 0.1.0。两台电脑无需使用完全相同的补丁版本。旧版完整缺失版本字段的第一版记录按 0.1.0 识别。缺少部分字段和未知格式都会被拒绝。
+工作站的版本来自 `package.json`。交接兼容条件在 `version.mjs` 中维护。0.3.0 沿用交接协议 1、数据格式 1。使用任务成员名单或任务树的项目要求 0.3.0 或更高版本接管。使用新增驱动或 Gemini Helium 的在岗员工需要 0.2.2 或更高版本接管。其他项目的最低兼容工作站仍为 0.1.0。两台电脑无需使用完全相同的补丁版本。旧版完整缺失版本字段的第一版记录按 0.1.0 识别。缺少部分字段和未知格式都会被拒绝。
 
 申请、处理远程停止、保存和接管时校验交接记录与申请设备。接管也会校验下载的快照与索引。发现不兼容会阻止该次操作并提示所需版本，保留已在运行的任务和本机项目。更新对应设备后刷新项目同步状态。旧程序本身无法识别新增字段，建议两端均升级至 0.2.0 或更高版本，再启用远程停止。
 
@@ -84,21 +84,21 @@ node tests/updates-check.mjs
 npm run release:build
 ```
 
-要在临时安装目录验证已签名的 0.2.1 → 0.2.2 升级和回退，可在保留两版签名产物的构建机运行以下检查。测试使用模拟的 GitHub 发行记录和真实的本机安装包。
+要在临时安装目录验证已签名的 0.2.2 → 0.3.0 升级和回退，可在保留两版签名产物的构建机运行以下检查。测试使用模拟的 GitHub 发行记录和真实的本机安装包。
 
 ```powershell
-$env:ALAYA_TEST_UPGRADE_FROM = '0.2.1'
+$env:ALAYA_TEST_UPGRADE_FROM = '0.2.2'
 try { node tests/updates-check.mjs } finally { Remove-Item Env:ALAYA_TEST_UPGRADE_FROM }
 ```
 
-`dist` 包含 `Alaya-Windows-0.2.2.zip`、`Alaya-Update-Windows-0.2.2.zip` 和各自的 `.sig` 文件。两种安装包均包含默认图标 `public/brand.svg`、`public/alaya.png` 和 `public/alaya.ico`。构建器拒绝覆盖同名产物。发布前请核对版本标签指向 Alaya 的提交，并确认四个附件均来自该版本。未持有私钥的电脑可以运行 `node release/build-update.mjs --preview` 在临时目录验证打包。
+`dist` 包含 `Alaya-Windows-0.3.0.zip`、`Alaya-Update-Windows-0.3.0.zip` 和各自的 `.sig` 文件。两种安装包均包含默认图标 `public/brand.svg`、`public/alaya.png` 和 `public/alaya.ico`。构建器拒绝覆盖同名产物。发布前请核对版本标签指向 Alaya 的提交，并确认四个附件均来自该版本。未持有私钥的电脑可以运行 `node release/build-update.mjs --preview` 在临时目录验证打包。
 
 发布者公钥保存在 `update-key.mjs`。Ed25519 私钥由当前 Windows 用户的 DPAPI 保护，位于 `.studio-publisher/signing.dpapi`，不随 Git 或 ZIP 分发。请妥善备份原发布机及账号恢复环境。单独复制该文件到另一台电脑通常无法解密。不要重新初始化签名身份。如果丢失签名能力，需要通过可信的离线方式向存量客户端分发新的公钥。
 
-**以下命令仅供有发布权限的维护者在确认公开发布时执行。** 以 0.2.2 为例，先确认 `origin` 指向官方仓库、本机 Git 已登录有写入权限的账号。提交历史和附件都将公开，请排除项目数据、私钥、凭据和本机备份。
+**以下命令仅供有发布权限的维护者在确认公开发布时执行。** 以 0.3.0 为例，先确认 `origin` 指向官方仓库、本机 Git 已登录有写入权限的账号。提交历史和附件都将公开，请排除项目数据、私钥、凭据和本机备份。
 
 ```powershell
-git push origin main dev v0.2.2
+git push origin main dev v0.3.0
 npm run release:publish -- Karashiki/alaya-workstation --confirm
 ```
 

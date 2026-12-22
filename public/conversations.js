@@ -285,7 +285,7 @@ const conversations = (() => {
       <h2>${e(w.name)}${pm?' <span class="badge active">PM</span>':''}</h2>
       <small>${e(w.templateName && w.templateName!=='自定义岗位'?w.templateName:short(w.role,30))} · ${e(workerDriver(w))}</small>
       </div><div class="actions">
-      ${btn('history','聊天记录',w.id)}
+      ${w.dismissedAt||syncUI.readOnly()||pm?'':button('member-start','新建任务',w.id,'small primary')}
       ${w.dismissedAt?badge('已离职'):btn('queue','任务队列'+(n?' '+n:''),w.id)}
       </div></header>
       ${jobs}`;
@@ -300,7 +300,7 @@ const conversations = (() => {
       <aside class="column roster-column"></aside>
       <section class="column chat-column">
         <div class="cv-mast"></div><div class="rt-navigation cv-nav"></div>
-        <div class="messages cv-stream scroll" tabindex="0" aria-label="工位对话" data-worker="${e(w.id)}">
+        <div class="messages cv-stream scroll" tabindex="0" aria-label="员工任务" data-worker="${e(w.id)}">
           <div class="cv-entries"></div>
         </div>
         <div class="cv-input"></div>
@@ -356,34 +356,20 @@ const conversations = (() => {
   function render(w,heading) {
     const fresh=view?.id!==w.id || view?.project!==w.projectId;
     if(fresh) mount(w);
-    const {stream}=view;
-    const pin=fresh || atBottom();
-    const point=!pin && chatWindow.anchor(view);
     const ctx=view.ctx=context(w);
+    ctx.canSend=false;
     const {members,inspector}=workersView(ctx);
     update(view.top,heading);
     update(view.roster,members,'.roster');
     update(view.sidebar,inspector,'.scroll');
     update(view.header,header(ctx));
-    update(view.input,composer(ctx));
-    const input=$('#chat-text'), draft=drafts.get(w.id)||'';
-    if(input && input.value!==draft) input.value=draft;
-    const first=view.rows?.[view.start];
-    view.rows=timeline(ctx);
-    if(pin || !first || view.rows.length<=pageSize || view.end>view.rows.length) {
-      view.end=view.rows.length;
-      view.start=Math.max(0,view.end-pageSize);
-    } else if(view.rows[view.start]?.id!==first.id) {
-      const pos=view.rows.findIndex(row=>row.id===first.id);
-      if(pos>=0) {
-        view.end=Math.min(view.rows.length,pos+view.end-view.start);
-        view.start=pos;
-      }
-    }
-    reconcile();
-    if(pin) stream.scrollTop=stream.scrollHeight;
-    else chatWindow.restore(view,point);
-    view.follow=atBottom();
+    const tasks=ctx.tasks.filter(t=>!t.convertedRoomId && !(t.workflow==='direct' && t.meetingId));
+    const approvals=ctx.approvals.filter(a=>a.status==='pending').map(approvalCard).join('');
+    const daily=oldItem('chat-'+w.id);
+    const history=ctx.messages.some(m=>!m.taskId)?button('meeting-open','查看历史对话',daily.id,'small quiet'):'';
+    const records=tasks.map(t=>button('task-open',t.title+' · '+(statusText[t.status]||t.status),t.id,'mini-row')).join('');
+    update(view.entries,approvals+section('参与的任务',records||empty('暂无任务'))+history);
+    view.rows=[];
   }
   function page(start,end,bottom=false) {
     view.start=start;

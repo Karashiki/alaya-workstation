@@ -20,6 +20,7 @@ import { analyzeUsage, usageMarkdown } from './usage-report.mjs';
 
 const root = fileURLToPath(new URL('.',import.meta.url));
 const publicFiles = new Set(['/index.html','/brand.svg','/style.css','/app.js','/attachments.js','/people.js','/people.css','/conversations.js','/conversations.css','/usage.js','/usage.css','/library.js','/library.css','/albums.js','/image-tags.js','/image-tags.css','/room-thread.js','/room-thread.css','/room-lists.js','/room-lists.css']);
+publicFiles.add('/task-tree.js');
 publicFiles.add('/sync.js');
 publicFiles.add('/sync.css');
 publicFiles.add('/updates.js');
