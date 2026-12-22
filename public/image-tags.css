@@ -1,0 +1,19 @@
+.form:is([data-form=it-edit],[data-form=it-manage]) {
+  grid-template-columns:minmax(0,1fr);
+  overflow-wrap:anywhere;
+}
+.it-selected { display:flex; align-items:center; gap:12px; font:12px/1.6 var(--mono); color:var(--muted); }
+.it-selected img { width:68px; height:57px; flex:none; object-fit:contain; background:var(--paper); border:1px solid var(--light-rule); }
+.it-labels { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
+.it-labels label { font-weight:600; }
+.it-labels select { font-size:13px; padding:5px 7px; }
+.it-labels input { min-width:0; }
+.it-chips { display:flex; flex-wrap:wrap; gap:6px; max-height:122px; padding:4px; margin-inline:-4px; overflow:auto; }
+.it-chips button[aria-pressed=true] { background:var(--green); color:white; border-color:var(--green); }
+.it-clear { margin:-6px 0 0; font-size:13px; cursor:pointer; }
+[data-form=it-edit] :is(input,textarea):disabled { background:var(--paper); color:var(--muted); }
+.it-impact { border-left:3px solid var(--green); background:var(--paper); font-size:13px; padding:10px 12px; }
+@media(max-width:560px) {
+  .it-chips button.small { min-height:34px; padding-inline:10px; }
+  .it-selected img { width:52px; height:48px; }
+}

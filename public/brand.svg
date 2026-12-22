@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100" role="img" aria-labelledby="name">
+  <title id="name">Alaya</title>
+  <rect width="100" height="100" rx="20" fill="#171715"/>
+  <path fill="#fbf9f3" fill-rule="evenodd" d="M9 82 40 21Q43 14 50 14T60 21L91 82H74L65 64C57 79 43 82 26 82ZM50 31 32 70Q51 65 59 50Z"/>
+  <circle cx="79" cy="23" r="6.5" fill="#e13b52"/>
+</svg>

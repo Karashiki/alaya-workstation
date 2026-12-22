@@ -1,0 +1,1147 @@
+'use strict';
+
+const $ = selector => document.querySelector(selector);
+const list = key => data[key] || [];
+const indexes=new WeakMap();
+function byId(key,id) {
+  const rows=list(key);
+  if(!indexes.has(rows)) indexes.set(rows,new Map(rows.map(row=>[row.id,row])));
+  return indexes.get(rows).get(id);
+}
+const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tabs = {meetings:['会议室','MEETINGS'],workers:['员工工位','WORKSTATIONS'],tasks:['协作工单','TASKS'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES']};
+const statusText = {stopping:'正在停止',replaced:'已替换',paused:'已暂停',assisting:'等待协作',planning:'协调分工',working:'员工执行中',clarify:'等你回复',queued:'排队中',running:'进行中',waiting:'待确认',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',drafting:'正在拆单',draft:'待派发',review:'待验收',pending:'待审批',approved:'已批准',rejected:'已拒绝',reviewing:'联审中',ready:'待定稿',dispatched:'已派发',idle:'空闲',waiting_approval:'待审批',done:'已完成'};
+const activeRun = r => r && ['queued','running','waiting','waiting_approval'].includes(r.status);
+const failedRun = r => r && !r.superseded && ['interrupted','cancelled','failed'].includes(r.status);
+const runStatus = r => r.superseded ? (['running','waiting'].includes(r.status)?'stopping':'replaced') : r.status;
+const fileName = a => a.name.split('/').pop() || a.name;
+const engines = {codex:'Codex CLI',gemini:'Gemini（Antigravity CLI）',deepseek:'DeepSeek API'};
+const engineName = value => engines[value] || value || '未设置';
+const driverReady = w => w?.deepseek?.configured ?? !!data.availability?.[w?.engine];
+const timestampFormat=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const timeOf = value => {
+  const date = new Date(value);
+  return value && !Number.isNaN(date.getTime()) ? timestampFormat.format(date) : '';
+};
+const badge = status => `<span class="badge ${['running','completed','approved','dispatched'].includes(status)?'active':['stopping','failed','pending','waiting','review','ready'].includes(status)?'attention':''}">${e(statusText[status] || status || '待处理')}</span>`;
+const button = (action,label,id='',cls='small',extra='') => `<button type="button" class="${cls}" data-action="${action}" data-id="${e(id)}" ${extra}>${e(label)}</button>`;
+const empty = (title,desc='',cta='') => `<div class="empty"><h3>${e(title)}</h3>${desc?`<p>${e(desc)}</p>`:''}${cta}</div>`;
+const largeEmpty = (title,desc,cta='') => `<div class="large-empty"><h2>${e(title)}</h2><p>${e(desc)}</p>${cta}</div>`;
+const field = (title,control) => `<label class="field">${e(title)}${control}</label>`;
+const input = (name,placeholder='',value='') => `<input name="${name}" value="${e(value)}" placeholder="${e(placeholder)}" required>`;
+const textarea = (name,placeholder='',value='',rows=3) => `<textarea name="${name}" rows="${rows}" placeholder="${e(placeholder)}" required>${e(value)}</textarea>`;
+const section = (title,body) => `<section class="section"><h3>${e(title)}</h3>${body}</section>`;
+const panel = (title,body,extra='') => `<section class="paper"><div class="stack-head"><h2>${e(title)}</h2>${extra}</div>${body}</section>`;
+const fileUrl = id => `/api/artifacts/${encodeURIComponent(id)}`;
+const dataSets = ['projects','workers','tasks','runs','messages','artifacts','approvals','meetings','events'];
+let data = Object.fromEntries(dataSets.map(key => [key,[]]));
+// Carry over this tab's selections and unsent drafts from the previous name.
+// Only retire a legacy value after its copy has been written.
+for(const key of Object.keys(sessionStorage)) {
+  if(!key.startsWith('sworld.')) continue;
+  const target='alaya.'+key.slice('sworld.'.length);
+  try {
+    if(sessionStorage.getItem(target)===null) sessionStorage.setItem(target,sessionStorage.getItem(key));
+    sessionStorage.removeItem(key);
+  } catch { /* The original stays available if browser storage is full. */ }
+}
+let projectId = sessionStorage.getItem('alaya.project') || '';
+let tab = Object.hasOwn(tabs,sessionStorage.getItem('alaya.tab')) ? sessionStorage.getItem('alaya.tab') : 'meetings';
+let workerId = '', taskId = '', meetingId = '';
+let linkedTaskId = new URL(location.href).searchParams.get('task');
+let linkedMeetingId = new URL(location.href).searchParams.get('meeting');
+const newRoom='new';
+let ticket = 0, noticeTimer, isOnline = false, loaded=false;
+let composing = false;
+const drafts = new Map();
+const refs = new Map();
+const busyActions = new Set();
+const projectRows = key => list(key).filter(item => item.projectId === projectId);
+const sharedWorkspaceEnabled = (p=byId('projects',projectId)) => p?.settings?.sharedWorkspace===true;
+// The current setting applies to new assignments. Past runs and snapshots keep their own destination.
+const artifactPath = a => a.shared ? 'Shared/Workspace/'+a.name : a.name;
+const workers = () => projectRows('workers').filter(w=>!w.dismissedAt);
+const workerName = id => byId('workers',id)?.name || '未指派';
+const employeeNo = w => w?.employeeNo ? `<span class="employee-no" title="工号">#${e(w.employeeNo)}</span>` : '';
+const employeeLabel = w => w?.employeeNo ? w.name+'（'+w.employeeNo+'）' : w?.name || '未指派';
+const selected = (key,id) => projectRows(key).find(item => item.id === id);
+const sortRecent = rows => [...rows].sort((a,b)=>String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+const runFor = id => byId('runs',id);
+const forTask = (key,id) => projectRows(key).filter(r=>r.taskId===id);
+const getWorkerOptions = (chosen='',source=workers()) => source.map(w=>`<option value="${e(w.id)}" ${w.id===chosen?'selected':''}>${e(employeeLabel(w))} · ${e(engineName(w.engine))}</option>`).join('');
+function say(message,error=false) {
+  clearTimeout(noticeTimer);
+  $('#notice').textContent = message;
+  $('#notice').classList.toggle('error',error);
+  noticeTimer = setTimeout(()=>{ $('#notice').textContent=''; },error?7000:3200);
+}
+function modal(title,body) {
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').innerHTML = body;
+  if (!$('#dialog').open) $('#dialog').showModal();
+}
+function form(type,body,label,extra='') {
+  return `<form class="form" data-form="${type}" ${extra}>${body}<p class="form-error" role="alert"></p><div class="form-foot">${button('modal-close','取消','','quiet')}<button class="primary" type="submit">${e(label)}</button></div></form>`;
+}
+function nav() {
+  if(!projectId) { $('#nav').innerHTML=''; return; }
+  $('#nav').innerHTML=Object.entries(tabs).map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}</button>`).join('');
+}
+function assignDefaults() {
+  if(!list('projects').length) {
+    projectId=workerId=taskId=meetingId='';
+    linkedMeetingId=linkedTaskId=null;
+    drafts.clear();
+    refs.clear();
+    attachments.clear();
+    for(const key of Object.keys(sessionStorage)) if(key.startsWith('alaya.')) sessionStorage.removeItem(key);
+  }
+  if (linkedMeetingId===newRoom) {
+    linkedMeetingId=null;
+    linkedTaskId=null;
+    meetingId=newRoom;
+    tab='meetings';
+    sessionStorage.setItem('alaya.tab',tab);
+  } else if (linkedMeetingId) {
+    const linked=byId('meetings',linkedMeetingId);
+    linkedMeetingId=null; linkedTaskId=null;
+    if(linked) { projectId=linked.projectId; meetingId=linked.id; tab='meetings'; sessionStorage.setItem('alaya.tab',tab); sessionStorage.setItem('alaya.meeting.'+projectId,meetingId); }
+    else say('没有找到链接中的会议。',true);
+  } else if (linkedTaskId) {
+    const linked=byId('tasks',linkedTaskId);
+    linkedTaskId=null;
+    if(linked) { projectId=linked.projectId; taskId=linked.id; tab='tasks'; sessionStorage.setItem('alaya.tab',tab); }
+    else say('没有找到链接中的工单。',true);
+  }
+  if (!byId('projects',projectId)) projectId=list('projects')[0]?.id || '';
+  if (!selected('workers',workerId)) workerId=selected('workers',sessionStorage.getItem('alaya.worker.'+projectId))?.id || workers()[0]?.id || '';
+  if (!selected('tasks',taskId)) taskId=selected('tasks',sessionStorage.getItem('alaya.task.'+projectId))?.id || sortRecent(projectRows('tasks'))[0]?.id || '';
+  if (meetingId!==newRoom && !selected('meetings',meetingId)) {
+    const saved=sessionStorage.getItem('alaya.meeting.'+projectId);
+    const remembered=selected('meetings',saved);
+    meetingId=saved===newRoom ? newRoom : remembered?.mode==='collaboration' ? remembered.id : sortRecent(projectRows('meetings')).find(m=>m.mode==='collaboration')?.id || newRoom;
+  }
+  if (projectId) sessionStorage.setItem('alaya.project',projectId);
+  const url=new URL(location.href);
+  const routes={task:projectId && tab==='tasks'?taskId:'',meeting:projectId && tab==='meetings'?meetingId:''};
+  for(const [key,route] of Object.entries(routes)) {
+    if(route) url.searchParams.set(key,route);
+    else url.searchParams.delete(key);
+  }
+  if(url.href!==location.href) history.replaceState(null,'',url);
+}
+const isComposer = el => el?.id==='chat-text' || el?.id==='room-text';
+function draw() {
+  assignDefaults();
+  if(composing && isComposer(document.activeElement)) {
+    if(document.activeElement.id!=='chat-text' || !byId('workers',workerId)?.dismissedAt) return;
+    rememberDraft(document.activeElement);
+    composing=false;
+  }
+  const active = document.activeElement;
+  const focused = active?.id;
+  const selection = isComposer(active) ? [active.selectionStart,active.selectionEnd] : null;
+  const room=tab==='meetings' && selected('meetings',meetingId);
+  const threaded=room?.mode==='collaboration';
+  const desk=projectId && tab==='workers' && selected('workers',workerId);
+  const oldStream = threaded || desk?null:$('.messages');
+  const streamId = oldStream?.dataset.worker;
+  const oldTop = oldStream?.scrollTop || 0;
+  const follow = !oldStream || oldStream.scrollHeight-oldStream.clientHeight-oldTop<65;
+  const openDetails = [...document.querySelectorAll('main details[open][data-key]')].map(el=>el.dataset.key);
+  const previousProject = $('#project').innerHTML;
+  const options = list('projects').map(p=>`<option value="${e(p.id)}">${e(p.name)}</option>`).join('') || '<option value="">暂无项目</option>';
+  if (previousProject!==options) $('#project').innerHTML=options;
+  $('#project').value=projectId;
+  $('#project').disabled=!projectId;
+  const projectFolder=$('#project-folder');
+  projectFolder.hidden=!projectId;
+  $('#project-settings').hidden=!projectId;
+  projectFolder.title=byId('projects',projectId)?.workspace || '打开项目文件夹';
+  syncUI.header();
+  nav();
+  const [label,english] = projectId ? tabs[tab] : ['工作项目','PROJECTS'];
+  const newMeeting=button('meeting-new','发起协作会议','','primary');
+  const topActions = projectId ? ({workers:button('worker-new','＋ 添加员工')+newMeeting,tasks:button('task-manual','手动建单')+button('task-pm','让 PM 拆单')+newMeeting,meetings:meetingId!==newRoom?newMeeting:'',art:'',delivery:''})[tab] : '';
+  if(!projectId || !['art','delivery'].includes(tab)) library.reset();
+  const reason=byId('projects',projectId)?.blockedReason;
+  const pending=projectId && peopleUI.pending();
+  const alert=reason?'<div class="project-alert" role="alert">'+e(reason)+' '+button('project-settings','项目设置')+'</div>':'';
+  const heading=`<header class="topline"><div><div class="eyebrow">${e(english)}</div><h1>${e(label)}</h1></div><div class="actions">${pending?button('project-rules','待审规范 · '+pending):''}${syncUI.readOnly()?'':topActions}</div></header>${alert}`;
+  if(!threaded) roomThread.reset();
+  if(!desk) conversations.reset();
+  if(threaded) roomThread.render(room,heading);
+  else if(desk) conversations.render(desk,heading);
+  else {
+    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:tasksView,meetings:meetingsView,art:library.view,delivery:library.view})[tab]();
+    $('#workspace').innerHTML=heading+body;
+  }
+  $('#workspace').setAttribute('aria-busy','false');
+  const stream = $('.messages');
+  document.querySelectorAll('main details[data-key]').forEach(el=>{if(openDetails.includes(el.dataset.key)) el.open=true;});
+  if (stream && !threaded && !desk) stream.scrollTop=follow || stream.dataset.worker!==streamId ? stream.scrollHeight : oldTop;
+  const nextComposer=selection && document.getElementById(focused);
+  if (nextComposer && nextComposer!==active && !nextComposer.disabled) {
+    nextComposer.focus({preventScroll:true});
+    nextComposer.setSelectionRange(...selection);
+  }
+  conversations.sync();
+}
+let stateTag='',collectionsTag='', forcedRefreshes=0;
+async function refresh(force=false) {
+  // A background poll must not supersede the state load that lets a newly
+  // opened meeting resolve its first message and attachment IDs.
+  if(!force && forcedRefreshes) return;
+  if(force) forcedRefreshes++;
+  const seq = ++ticket;
+  try {
+    const headers={'X-Alaya-View':'desktop'};
+    if(collectionsTag) headers['X-Alaya-Collections']=collectionsTag;
+    if(stateTag && !force && isOnline) headers['If-None-Match']=stateTag;
+    const res = await fetch('/api/state',{cache:'no-store',headers});
+    if(res.status===304) return;
+    if(!res.ok) throw new Error(`HTTP ${res.status}`);
+    const next = await res.json();
+    if(seq!==ticket) return;
+    if(!Array.isArray(next.projects)) throw new Error('项目数据不可用');
+    for(const key of next.reused || []) {
+      if(!collectionsTag || !['artifacts','messages','meetings','imageNotes'].includes(key) || !Array.isArray(data[key])) {
+        collectionsTag=stateTag='';
+        throw new Error('正在重新同步项目数据');
+      }
+      next[key]=data[key];
+    }
+    delete next.reused;
+    collectionsTag=res.headers.get('X-Alaya-Collections') || '';
+    stateTag=res.headers.get('ETag') || '';
+    data=next;
+    draw();
+    loaded=true;
+    isOnline=true;
+    $('#connection').textContent='本地已连接';
+    $('#indicator').classList.add('online');
+  } catch(err) {
+    if(seq!==ticket) return;
+    isOnline=false;
+    $('#connection').textContent='连接中断';
+    $('#indicator').classList.remove('online');
+    if(!loaded) $('#workspace').innerHTML=largeEmpty('暂时无法连接工作站',err.message,button('refresh','重新连接'));
+  } finally {
+    if(force) forcedRefreshes--;
+  }
+}
+async function requestAction(action,fields={}) {
+  const response=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok) {
+    const error=new Error(result.error || `操作失败 (${response.status})`);
+    if(result.code) error.code=result.code;
+    throw error;
+  }
+  return result;
+}
+async function post(action,fields={},message='') {
+  const result=await requestAction(action,{...fields,requestId:crypto.randomUUID()});
+  if(message) say(message);
+  await refresh(true);
+  return result;
+}
+async function pickProjectFolder(el) {
+  const form=el.form, input=form.elements.baseDir, submit=form.querySelector('[type=submit]');
+  if(submit.disabled) return;
+  const error=form.querySelector('.form-error');
+  error.textContent='';
+  el.disabled=submit.disabled=input.disabled=true;
+  el.textContent='选择中…';
+  try {
+    const result=await requestAction('folder.pick');
+    if(result.path) input.value=result.path;
+  } catch(err) {
+    error.textContent=err.message;
+  } finally {
+    el.disabled=submit.disabled=input.disabled=false;
+    el.textContent='选择文件夹';
+  }
+}
+async function openFolder(workerId) {
+  const target=workerId ? selected('workers',workerId) : byId('projects',projectId);
+  try {
+    await requestAction('folder.open',{projectId,workerId});
+  } catch(err) {
+    if(!target?.workspace || $('#dialog').open) throw err;
+    modal('无法打开文件夹',`<div class="form"><p class="form-error" role="alert">${e(err.message)}</p>
+      ${field('文件夹路径',`<input readonly value="${e(target.workspace)}">`)}
+      <div class="form-foot">${button('modal-close','关闭')}</div></div>`);
+    $('#dialog input').select();
+  }
+}
+const failureLabels={
+  permission:'工具权限受限',auth:'登录或认证失败',network:'连接异常',quota:'额度或频率受限',
+  timeout:'执行超时',model:'模型不可用',empty:'缺少最终答复',protocol:'回复格式异常',
+  'codex-runtime':'Codex 运行环境不可用',
+  unavailable:'驱动不可用',execution:'执行失败',unconfirmed:'结果待核查',recovery:'文件恢复异常'
+};
+function runFeedback(run,visibleText='') {
+  if(!data.capabilities?.runtimePolicy || !failedRun(run) || !run.failureKind || run.retriedBy) return '';
+  const label=failureLabels[run.failureKind] || '执行异常';
+  const reason=run.error && !visibleText.includes(run.error)?`<p>${e(run.error)}</p>`:'';
+  const advice=run.suggestion && !visibleText.includes(run.suggestion)?`<p>${e(run.suggestion)}</p>`:'';
+  return `<div class="run-feedback"><strong>${e(label)}</strong>${reason}${advice}</div>`;
+}
+function runActivity(run) {
+  if(!data.capabilities?.runtimePolicy || !run || runStatus(run)!=='running' || !run.timeoutMinutes) return '';
+  const stamp=timeOf(run.lastActivityAt || run.startedAt);
+  const idle=run.idleSince?'暂未收到新活动，仍在等待':'';
+  return `<small class="run-activity${idle?' idle':''}">${idle?'<strong>'+idle+'</strong>':''}${stamp?'最近活动 '+e(stamp)+' · ':''}上限 ${e(run.timeoutMinutes)} 分钟</small>`;
+}
+function runTimingDetails(run) {
+  const t=run.timings;
+  if(!t || !Number.isFinite(t.totalMs)) return '';
+  const duration=ms=>ms<1000?ms+' 毫秒':(ms/1000).toFixed(2)+' 秒';
+  const line=(label,ms)=>Number.isFinite(ms)?label+' '+duration(ms):'';
+  const parts=values=>values.filter(Boolean).join(' · ');
+  const rows=[parts([line('排队',t.queueMs),line('准备附件',t.inputsMs),line('开工快照',t.beforeMs)])];
+  if(t.snapshot?.files) rows.push('检查 '+t.snapshot.files+' 个文件，新增快照对象 '+t.snapshot.written+' 个');
+  for(const [i,c] of (t.turns || []).entries()) {
+    rows.push(parts([t.turns.length>1?'第 '+(i+1)+' 轮':'',c.warm?'复用连接':'新建连接',line('CLI 就绪',c.readyMs)]));
+    const session={new:'新建会话',resume:'续接原会话',fork:'从原会话创建分支',rebuild:'原会话不可用，已重建'};
+    rows.push(parts([session[c.sessionMode],line('等待旧连接释放',c.releaseWaitMs),
+      c.writerConflicts?'写入占用 '+c.writerConflicts+' 次':'',c.compacted?'检测到上下文压缩':'']));
+    rows.push(parts([line('初始化',c.initMs),line('启动自检',c.checkMs),line('配置与会话',c.threadMs)]));
+    rows.push(parts([line('首个 Token',c.firstTokenMs),line('首次工具调用',c.firstToolMs),line('首段文字',c.firstTextMs)]));
+    rows.push(parts([line('模型回合',c.turnMs),c.toolCount?line('工具累计（'+c.toolCount+' 次）',c.toolMs):'',c.promptChars?'发送 '+c.promptChars+' 字符':'']));
+  }
+  rows.push(parts([line('交付快照',t.collectMs),line('回滚',t.rollbackMs)]));
+  return '<details class="run-timings" data-key="time-'+e(run.id)+'"><summary>分段耗时 · 执行 '+duration(t.totalMs)+'</summary>'+
+    rows.filter(Boolean).map(text=>'<small>'+e(text)+'</small>').join('')+
+    (t.turns?.length?'<small>首次响应从提交回合起算。模型回合包含工具等待，并行工具耗时可能重叠。</small>':'')+'</details>';
+}
+function runDetails(run) {
+  const events=list('events').filter(x=>x.runId===run.id);
+  const status=runStatus(run);
+  const path=run.shared?'Shared/Workspace':'';
+  return `<details data-key="run-${e(run.id)}"><summary>${e(statusText[status]||status)} · 执行记录 (${events.length})${path?' · '+path:''}</summary>${runTimingDetails(run)}<pre>${e(events.map(v=>`${timeOf(v.createdAt)} ${v.text || ''}`).join('\n') || '暂无执行记录。')}${run.error?'\n'+e(run.error):''}</pre>${failedRun(run) && !run.retriedBy && !byId('workers',run.workerId)?.dismissedAt?button('run-retry','重试此步骤',run.id):''}</details>`;
+}
+function liveBubble(r) {
+  return r?.partialText && ['running','waiting'].includes(r.status) ? `<article class="message"><div class="message-head"><strong>${e(workerName(r.workerId))}</strong>${badge(runStatus(r))}</div><p class="copy">${e(r.partialText)}</p></article>` : '';
+}
+function approvalCard(a) {
+  return `<div class="approval"><div class="line"><strong>${a.kind==='support'?'协作申请':a.kind==='art'?'美术申请':'操作审批'}</strong>${badge(a.status)}</div><p class="copy">${e(a.description)}</p>${a.status==='pending'?`<div class="actions">${button('approve',a.kind==='support'?'同意协作':a.kind==='art'?'批准并发往美术工坊':'批准本次操作',a.id,'small primary')}${button('reject','拒绝',a.id)}</div>`:''}</div>`;
+}
+function modelChoices(engine) {
+  return data.modelCatalog?.[engine] || [];
+}
+function choiceOptions(choices,value) {
+  return choices.map(item=>`<option value="${e(item.id)}" ${item.id===value?'selected':''}>${e(item.label)}</option>`).join('');
+}
+function deepSeekFields(settings=data.deepseekDefaults) {
+  const {baseUrl,timeoutSeconds,maxTokens,hasKey}=settings;
+  const hint=hasKey?'已保存员工密钥，留空保持不变':data.availability.deepseek && baseUrl===data.deepseekDefaults.baseUrl?'留空使用工作站密钥':'请输入 API Key';
+  return `<fieldset class="api-fields">
+    <legend>DeepSeek 连接</legend>
+    ${field('API 基础地址',`<input type="url" name="baseUrl" value="${e(baseUrl)}" placeholder="https://api.deepseek.com" spellcheck="false" required>`)}
+    ${field('API Key',`<input type="password" name="apiKey" placeholder="${e(hint)}" maxlength="2048" autocomplete="new-password" spellcheck="false">`)}
+    ${hasKey?'<label class="choice"><input type="checkbox" name="clearKey">清除该员工保存的密钥</label>':''}
+    <div class="model-row">
+      ${field('请求超时（秒）',`<input name="timeoutSeconds" type="number" min="1" max="3600" value="${e(timeoutSeconds)}" required>`)}
+      ${field('最大输出 Token 数',`<input name="maxTokens" type="number" min="1" max="393216" value="${e(maxTokens)}" placeholder="使用模型默认值">`)}
+    </div>
+    <div class="probe">${button('deepseek-test','测试连接')}<output role="status" aria-live="polite">仅查询可用模型，不保存设置。</output></div>
+  </fieldset>`;
+}
+const timeBudgets=[
+  {id:'auto',label:'自动（30 或 60 分钟）'},
+  {id:'standard',label:'30 分钟'},
+  {id:'long',label:'60 分钟'}
+];
+const toolProfiles=[
+  {id:'standard',label:'资料与文档'},
+  {id:'development',label:'开发'},
+  {id:'testing',label:'测试'}
+];
+function executionModes() {
+  const independent=data.capabilities.geminiTerminalSandbox===true;
+  return [
+    {id:'auto',label:'智能',hint:independent?'按需提供目录清单。仅在任务需要时提供已授权的终端命令。':'按需提供目录清单。仅在任务需要时提供已授权的沙箱命令。'},
+    {id:'strict',label:independent?'固定命令':'严格隔离',hint:independent?'按需提供目录清单。始终保留该员工已获授权的终端命令。':'按需提供目录清单。始终保留已授权的终端命令，所有命令均在沙箱中运行。'},
+    {id:'files',label:'纯资料',hint:'按需提供目录清单，可在授权范围内读写文件。禁用终端，保留已保存的工具权限与命令。'}
+  ];
+}
+function executionMode(engine,value) {
+  if(engine!=='gemini' || data.capabilities?.geminiExecutionModes!==true) return;
+  const choices=executionModes();
+  return choices.find(mode=>mode.id===value) || choices[0];
+}
+function supportsTerminalSandbox(engine) {
+  if(engine==='codex') return data.capabilities?.codexTerminalSandbox===true;
+  return engine==='gemini' && data.capabilities?.geminiTerminalSandbox===true;
+}
+function sandboxHint(engine,enabled) {
+  if(engine==='codex') return enabled?'在沙箱中执行，限制工作区外的写入和网络访问。':'关闭后，Codex 可读写项目外的文件并访问网络，命令可能无需审批即可执行。请仅用于可信任务。';
+  return enabled?'在沙箱中运行终端命令，限制文件和网络访问。':'已关闭终端隔离，命令可能读写项目外的文件。请仅运行可信脚本。';
+}
+function sandboxField(engine,enabled) {
+  return `<div class="sandbox-setting">
+    <label><span>终端沙箱</span>
+      <span class="sandbox-state" aria-hidden="true">${enabled?'开启':'关闭'}</span>
+      <input type="checkbox" role="switch" name="terminalSandbox" data-engine="${e(engine)}" aria-describedby="sandbox-hint sandbox-scope" ${enabled?'checked':''}>
+    </label>
+    <small id="sandbox-hint" aria-live="polite">${sandboxHint(engine,enabled)}</small>
+    <small id="sandbox-scope">${engine==='codex'?'仅影响该员工的新任务。会议协调、变更判断和消息分流仍使用只读沙箱。':'仅影响该员工的新任务，命令权限不变。纯资料模式始终禁用终端。'}</small>
+  </div>`;
+}
+function commandHint(profile) {
+  const development=profile==='development';
+  return `<summary>查看支持的命令</summary>
+    <p>测试可用 npm test、npm run test、node --test、dotnet test 或 pytest。${development?'构建可用 npm run build 或 dotnet build。':''}</p>
+    <p>Unity 命令示例</p>
+    <pre>Unity -batchmode -projectPath . -runTests -testPlatform EditMode -logFile tests.log${development?'\nUnity -batchmode -quit -projectPath . -executeMethod Build.Run -logFile build.log':''}</pre>`;
+}
+function runtimeFields(engine,settings={}) {
+  if(!data.capabilities?.runtimePolicy || !['codex','gemini'].includes(engine)) return '';
+  const gemini=engine==='gemini', profile=settings.toolProfile || 'standard';
+  const mode=executionMode(engine,settings.executionMode), filesOnly=mode?.id==='files';
+  const commands=!filesOnly && profile!=='standard';
+  return `<fieldset class="runtime-fields"><legend>执行设置</legend>
+    <div class="model-row">
+      ${field('单次执行上限',`<select name="timeBudget">${choiceOptions(timeBudgets,settings.timeBudget || 'auto')}</select>`)}
+      ${gemini?field('工具权限',`<select name="toolProfile" ${filesOnly?'disabled':''}>${choiceOptions(toolProfiles,profile)}</select>`):''}
+    </div>
+    <small>自动模式下常规任务 30 分钟，开发或构建任务 60 分钟。连续 5 分钟无新活动时检查执行状态。</small>
+    ${mode?field('执行策略',`<select name="executionMode" aria-describedby="execution-hint">${choiceOptions(executionModes(),mode.id)}</select>`)+
+      `<small id="execution-hint" aria-live="polite">${e(mode.hint)}</small>`:''}
+    ${supportsTerminalSandbox(engine)?sandboxField(engine,settings.terminalSandbox!==false):''}
+    ${gemini?`<div class="runtime-commands" ${commands?'':'hidden'}>
+      <label class="field">允许的命令（选填）
+        <textarea name="allowedCommands" aria-describedby="command-hints" rows="3" spellcheck="false" placeholder="每行一条完整命令，最多 12 条" ${commands?'':'disabled'}>${e((settings.allowedCommands || []).join('\n'))}</textarea>
+      </label>
+      <small id="command-hints">仅授权可信项目脚本。每行一条完整命令，最多 12 条，按整行匹配，不支持通配符或组合命令。</small>
+      <details>${commandHint(profile)}</details>
+    </div><small>仅对该员工的工作站会话生效。项目文档、资源和交付目录只读。需要交互审批的操作可能被阻止。</small>`:''}
+  </fieldset>`;
+}
+function runtimeFacts(w) {
+  if(!data.capabilities?.runtimePolicy || !['codex','gemini'].includes(w.engine)) return '';
+  const budget=timeBudgets.find(t=>t.id===w.timeBudget) || timeBudgets[0];
+  const profile=toolProfiles.find(t=>t.id===w.toolProfile) || toolProfiles[0];
+  const mode=executionMode(w.engine,w.executionMode);
+  const count=w.allowedCommands?.length;
+  return `<dt>单次执行上限</dt><dd>${e(budget.label)}</dd>${w.engine==='gemini'?
+    `<dt>工具权限</dt><dd>${e(profile.label)}${count?' · 已指定 '+e(count)+' 条命令':''}</dd>`:''}
+    ${mode?`<dt>执行策略</dt><dd>${e(mode.label)}${mode.id==='files'?' · 终端已禁用':''}</dd>`:''}
+    ${supportsTerminalSandbox(w.engine)?`<dt>终端沙箱</dt><dd>${w.terminalSandbox===false?'<strong class="sandbox-off">关闭</strong>':'开启'}</dd>`:''}`;
+}
+function modelFields(engine,model='',effort='',settings) {
+  const models=modelChoices(engine);
+  const chosen=models.find(item=>item.id===model) || models[0];
+  const hint=engine==='gemini'?`<small>${data.availability.gemini?'已检测到 agy。请确保当前用户已通过 agy login 登录。':'未检测到 agy。请安装 Antigravity CLI 或设置 AGY_BIN。'}</small>`:'';
+  return `<div class="model-fields"><div class="model-row">${field('模型档位',`<select name="model">${choiceOptions(models,chosen?.id)}</select>`)}${field('推理强度',`<select name="reasoningEffort">${choiceOptions(chosen?.efforts || [],effort)}</select>`)}</div>${engine==='deepseek'?deepSeekFields(settings):hint+runtimeFields(engine,settings)}</div>`;
+}
+function workerSettings(form) {
+  const fields=form.elements;
+  const options={model:fields.model.value,reasoningEffort:fields.reasoningEffort.value};
+  if(data.capabilities?.runtimePolicy && fields.timeBudget) {
+    options.timeBudget=fields.timeBudget.value;
+    if(data.capabilities.geminiExecutionModes===true && fields.executionMode) options.executionMode=fields.executionMode.value;
+    if(supportsTerminalSandbox(fields.terminalSandbox?.dataset.engine)) options.terminalSandbox=fields.terminalSandbox.checked;
+    // Omit dormant settings so saving files-only mode preserves prior grants.
+    if(fields.toolProfile && !fields.toolProfile.disabled) {
+      options.toolProfile=fields.toolProfile.value;
+      options.allowedCommands=options.toolProfile==='standard'?[]:
+        fields.allowedCommands.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+      if(options.allowedCommands.length>12) throw new Error('最多允许指定 12 条命令。');
+    }
+  }
+  if(fields.baseUrl) options.deepseek={
+    baseUrl:fields.baseUrl.value.trim(),apiKey:fields.apiKey.value.trim(),clearKey:!!fields.clearKey?.checked,
+    timeoutSeconds:fields.timeoutSeconds.valueAsNumber,maxTokens:fields.maxTokens.valueAsNumber || null
+  };
+  return options;
+}
+async function probeDeepSeek(el) {
+  const form=el.form, output=el.nextElementSibling;
+  for(const field of form.querySelectorAll('.api-fields input')) if(!field.reportValidity()) return;
+  el.disabled=true;
+  output.className='pending';
+  output.textContent='正在查询模型列表…';
+  try {
+    const response=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'deepseek.test',workerId:form.dataset.id,...workerSettings(form)})});
+    const result=await response.json();
+    if(output.className!=='pending') return;
+    output.className=response.ok?'success':'error';
+    output.textContent=response.ok?'连接成功，模型可用 · '+result.model:result.error || '连接失败，请检查配置。';
+  } catch {
+    if(output.className!=='pending') return;
+    output.className='error';
+    output.textContent='无法连接本地工作站，请检查服务状态。';
+  } finally { el.disabled=false; }
+}
+function rosterMember(member,job) {
+  const state=member.dismissedAt?'已离职':statusText[job?.status] || '空闲';
+  return `<button class="worker ${member.id===workerId?'current':''}" data-action="worker" data-id="${e(member.id)}" aria-pressed="${member.id===workerId}"><span class="avatar ${member.engine==='deepseek'?'api':''}">${e([...member.name][0])}</span><span><strong>${e(member.name)}</strong>${byId('projects',projectId)?.pmId===member.id?'<span class="pm-label">PM</span>':''}${employeeNo(member)}<small>${e(engineName(member.engine))} · ${e(state)}</small></span></button>`;
+}
+function workersView(ctx) {
+  const w=ctx?.worker;
+  const current=workers(), former=projectRows('workers').filter(member=>member.dismissedAt);
+  const jobs=new Map();
+  for(const run of sortRecent(projectRows('runs').filter(activeRun))) {
+    const job=jobs.get(run.workerId);
+    if(!job || (!['running','waiting'].includes(job.status) && ['running','waiting'].includes(run.status))) jobs.set(run.workerId,run);
+  }
+  const roster=current.map(member=>rosterMember(member,jobs.get(member.id))).join('') || empty('暂无在岗员工');
+  const archive=former.length?`<details class="former-workers" data-key="former-${e(projectId)}" ${w?.dismissedAt?'open':''}><summary>离职员工（${former.length}）</summary>${former.map(member=>rosterMember(member)).join('')}</details>`:'';
+  const members=`<div class="column-head"><h2>项目员工</h2><span class="tally" aria-label="在岗人数">${current.length}</span></div><div class="scroll roster">${roster}${archive}</div>`;
+  if(!w) {
+    const chat=largeEmpty(former.length?'当前没有在岗员工':'创建第一个员工','为员工选择角色和智能体，然后就能从这里交办工作。',button('worker-new','添加员工','','primary'));
+    return `<div class="grid"><aside class="column roster-column">${members}</aside><section class="column chat-column">${chat}</section></div>`;
+  }
+  const {tasks,files}=ctx;
+  const engineStatus=(driverReady(w)?'已检测到 ':'未检测到 ')+(w?.engine==='deepseek'?'API Key':w?.engine==='gemini'?'Antigravity CLI':'Codex CLI');
+  const model=modelChoices(w.engine).find(option=>option.id===(w.model || ''));
+  const effort=model?.efforts.find(option=>option.id===(w.reasoningEffort || ''));
+  const settings=(w.dismissedAt?'':button('worker-configure','设置模型',w.id)+button('worker-profile','岗位说明书',w.id))+button('worker-memory','工作记忆',w.id);
+  const workInfo=`<div class="worker-profile"><dl class="fact-list">
+    <dt>工号</dt><dd>${e(w.employeeNo || '未分配')}</dd>
+    <dt>接入方式</dt><dd>${e(engineName(w.engine))}</dd>
+    <dt>驱动状态</dt><dd class="${driverReady(w)?'detected':'missing'}">${e(engineStatus)}</dd>
+    <dt>模型档位</dt><dd>${e(model?.label || w.model || '默认')}</dd>
+    <dt>推理强度</dt><dd>${e(effort?.label || w.reasoningEffort || '默认')}</dd>
+    ${runtimeFacts(w)}
+    <dt>员工目录</dt><dd><code>${e(w.workspace || '等待目录信息')}</code></dd>
+    ${!w.dismissedAt && sharedWorkspaceEnabled()?`<dt>${w.engine==='deepseek'?'文字交付代存目录':'正式任务目录'}</dt><dd><code>Shared/Workspace</code></dd>`:''}</dl>
+    <div class="actions">${button('worker-folder','打开员工文件夹',w.id)}${settings}</div></div>`;
+  const dismissal=!w.dismissedAt?section('人员管理',button('worker-dismiss','裁员',w.id,'small quiet destructive',w.dismissBlockedReason?'disabled aria-describedby="dismiss-reason"':'')+(w.dismissBlockedReason?`<p id="dismiss-reason" class="manage-note">${e(w.dismissBlockedReason)}</p>`:'')):'';
+  const tickets=tasks.slice(0,5).map(t=>`<button class="mini-row" data-action="${t.workflow==='direct'?'cv-detail':'task-open'}" data-id="${e(t.id)}">${e(t.title)}<small>${e(statusText[t.status]||t.status)}</small></button>`).join('')+
+    (tasks.length>5?button('cv-tasks','全部任务（'+tasks.length+'）',w.id):'');
+  const products=files.length?roomLists.workerProducts(w.id,files):'<small>文件交付后会出现在这里</small>';
+  const info=workInfo+dismissal+section('参与的任务',tickets || '<small>暂无关联任务</small>')+section('工位产物',products);
+  return {members,inspector:`<div class="column-head"><h2>工位档案</h2></div><div class="scroll">${info}</div>`};
+}
+async function clickAction(action,id,el) {
+  if(action.startsWith('update-')) return updatesUI.click(action,id);
+  if(action.startsWith('sync-')) return syncUI.click(action,id,el);
+  if(action.startsWith('rt-')) return roomThread.click(action,id,el);
+  if(action.startsWith('rl-')) return roomLists.click(action,id,el);
+  if(action.startsWith('it-')) return imageTags.click(action,id,el);
+  if(action.startsWith('lib-')) return library.click(action,id);
+  if(action.startsWith('attachment-')) return attachments.click(action,id,el.form);
+  if(action==='cv-detail' && tab==='tasks' && selected('tasks',id)?.ownerId) {
+    workerId=selected('tasks',id).ownerId;
+    tab='workers';
+    sessionStorage.setItem('alaya.tab',tab);
+    sessionStorage.setItem('alaya.worker.'+projectId,workerId);
+    draw();
+  }
+  if(action.startsWith('cv-')) return conversations.click(action,id,el);
+  if(await peopleUI.click(action,id,el)) return;
+  if(actionDialog(action,id,el)) return;
+  switch(action) {
+    case 'tab': tab=id; sessionStorage.setItem('alaya.tab',tab); draw(); break;
+    case 'worker': workerId=id;sessionStorage.setItem('alaya.worker.'+projectId,id);draw();break;
+    case 'start-writing':$('#chat-text')?.focus();break;
+    case 'worker-open': tab='workers';workerId=id;sessionStorage.setItem('alaya.tab',tab);sessionStorage.setItem('alaya.worker.'+projectId,id);draw();break;
+    case 'task-open': tab='tasks'; taskId=id;sessionStorage.setItem('alaya.task.'+projectId,id);sessionStorage.setItem('alaya.tab',tab);draw();break;
+    case 'meeting-new':
+    case 'meeting-open':
+      tab='meetings';meetingId=action==='meeting-new'?newRoom:id;
+      sessionStorage.setItem('alaya.tab',tab);sessionStorage.setItem('alaya.meeting.'+projectId,meetingId);
+      draw();if(action==='meeting-new') $('#room-text')?.focus();break;
+    case 'room-progress': {
+      await post('meeting.say',{meetingId:id,text:'进度如何？'});
+      if(tab==='meetings' && meetingId===id) roomThread.latest();
+      break;
+    }
+    case 'room-reassess':await post('meeting.reassess',{meetingId:id,revision:Number(el.dataset.revision)},'已重新提交待处理的要求');break;
+    case 'room-resume-coordination':await post('meeting.resumeCoordination',{meetingId:id,revision:Number(el.dataset.revision)},'已恢复协调，沿用此前成果');break;
+    case 'room-accept':await post('meeting.accept',{meetingId:id,revision:Number(el.dataset.revision)},'会议交付已验收');break;
+    case 'room-usage':await showMeetingUsage(id);break;
+    case 'workspace-download':await downloadWorkspace(id,el);break;
+    case 'modal-close':$('#dialog').close();break;
+    case 'folder-pick':await pickProjectFolder(el);break;
+    case 'project-folder':await openFolder();break;
+    case 'worker-folder':await openFolder(id);break;
+    case 'deepseek-test':await probeDeepSeek(el);break;
+    case 'item-add':$('#item-list').insertAdjacentHTML('beforeend',itemEditor());break;
+    case 'item-remove':el.closest('.item-editor')?.remove();break;
+    case 'refresh':await refresh(true);break;
+    case 'run-cancel':await post('run.cancel',{runId:id},'已申请停止运行');break;
+    case 'run-retry':await post('run.retry',{runId:id},'已重新提交此步骤');break;
+    case 'task-complete':await post('task.complete',{taskId:id},'工单已验收');break;
+    case 'comic-accept':await post('task.complete',{taskId:id,imageId:el.dataset.image},'这版漫画已验收');break;
+    case 'approve':
+    case 'reject':await post('approval.resolve',{approvalId:id,approved:action==='approve'},action==='approve'?'已批准':'已拒绝');break;
+  }
+}
+document.addEventListener('click',async ev=>{
+  const el=ev.target.closest('button[data-action]');
+  if(!el || el.disabled) return;
+  const {action,id=''}=el.dataset, key=`click:${action}:${id}`;
+  if(busyActions.has(key)) return;
+  busyActions.add(key);
+  try{await clickAction(action,id,el);}catch(err){say(err.message,true);}finally{busyActions.delete(key);}
+});
+document.addEventListener('submit',async ev=>{
+  const el=ev.target.closest('form[data-form]');
+  if(!el) return;
+  ev.preventDefault();
+  const key=`form:${el.dataset.form}:${el.dataset.id||projectId}`;
+  if(busyActions.has(key)) return;
+  busyActions.add(key);
+  const submit=el.querySelector('[type="submit"]');
+  if(submit) submit.disabled=true;
+  const error=el.querySelector('.form-error');
+  if(error) error.textContent='';
+  try{await submitForm(el);}catch(err){
+    if(el.isConnected && el.querySelector('.form-error')) el.querySelector('.form-error').textContent=err.message;
+    else say(err.message,true);
+  }finally{
+    busyActions.delete(key);
+    if(submit) submit.disabled=false;
+    const current=$('form.room-composer, form.cv-composer');
+    if(current && current.dataset.form===el.dataset.form && current.dataset.id===el.dataset.id) current.querySelector('button[type="submit"]').disabled=current.querySelector('textarea').disabled;
+  }
+});
+function rememberDraft(el) {
+  if(el.id==='chat-text') drafts.set(workerId,el.value);
+  if(el.id==='room-text') {
+    if(el.value) sessionStorage.setItem(el.dataset.draft,el.value);
+    else sessionStorage.removeItem(el.dataset.draft);
+  }
+}
+document.addEventListener('input',ev=>rememberDraft(ev.target));
+document.addEventListener('compositionstart',ev=>{if(isComposer(ev.target))composing=true;});
+document.addEventListener('compositionend',ev=>{
+  if(isComposer(ev.target)){composing=false;rememberDraft(ev.target);requestAnimationFrame(()=>{if(!composing)draw();});}
+});
+document.addEventListener('keydown',ev=>{
+  if(isComposer(ev.target) && ev.key==='Enter' && (ev.ctrlKey||ev.metaKey) && !ev.isComposing) {
+    ev.preventDefault();
+    const el=ev.target.closest('form');
+    if(!el.querySelector('button[type="submit"]').disabled) el.requestSubmit();
+  }
+});
+$('#project').addEventListener('change',ev=>{
+  projectId=ev.target.value; workerId='';taskId='';meetingId='';draw();
+});
+$('#dialog').addEventListener('close',()=>{
+  if(!$('#dialog').open) $('#dialog-body').replaceChildren();
+});
+$('#dialog').addEventListener('input',ev=>{
+  const output=ev.target.closest('.model-fields')?.querySelector('.probe output');
+  if(output) {
+    output.className='';
+    output.textContent='仅查询可用模型，不保存设置。';
+  }
+});
+$('#dialog').addEventListener('change',ev=>{
+  const field=ev.target, form=field.form;
+  if(field.name==='item-kind' || field.name==='item-worker') {
+    const item=field.closest('.item-editor');
+    item.querySelector('.shared-hint').hidden=item.querySelector('[name=item-kind]').value!=='shared';
+    form.querySelector('.form-error').textContent='';
+    return;
+  }
+  if(!['worker','worker-configure','project'].includes(form?.dataset.form)) return;
+  if(field.name==='engine') {
+    form.querySelector('.model-fields').outerHTML=modelFields(field.value);
+    form.querySelector('.form-error').textContent='';
+  } else if(field.name==='terminalSandbox') {
+    form.querySelector('.sandbox-state').textContent=field.checked?'开启':'关闭';
+    form.querySelector('#sandbox-hint').textContent=sandboxHint(field.dataset.engine,field.checked);
+  } else if(field.name==='toolProfile' || field.name==='executionMode') {
+    const profile=form.elements.toolProfile;
+    if(field.name==='executionMode') {
+      const mode=executionMode('gemini',field.value);
+      if(!mode) return;
+      form.querySelector('#execution-hint').textContent=mode.hint;
+      profile.disabled=mode.id==='files';
+    }
+    const commands=form.querySelector('.runtime-commands');
+    commands.hidden=profile.disabled || profile.value==='standard';
+    form.elements.allowedCommands.disabled=commands.hidden;
+    commands.querySelector('details').innerHTML=commandHint(profile.value);
+    form.querySelector('.form-error').textContent='';
+  } else if(field.name==='clearKey') {
+    form.elements.apiKey.value='';
+    form.elements.apiKey.disabled=field.checked;
+  } else if(field.name==='model') {
+    const engine=form.elements.engine?.value || byId('workers',form.dataset.id)?.engine;
+    const choices=modelChoices(engine).find(model=>model.id===field.value)?.efforts || [];
+    const effort=form.elements.reasoningEffort;
+    effort.innerHTML=choiceOptions(choices,effort.value);
+  }
+});
+$('#dialog').addEventListener('click',ev=>{
+  if(ev.target!==$('#dialog')) return;
+  const r=$('#dialog').getBoundingClientRect();
+  if(ev.clientX<r.left || ev.clientX>r.right || ev.clientY<r.top || ev.clientY>r.bottom) $('#dialog').close();
+});
+async function poll() {
+  await refresh();
+  window.setTimeout(poll,document.hidden?5000:1400);
+}
+
+function actionDialog(action,id,el) {
+  switch(action) {
+    case 'room-transfer':roomTransferDialog(id);return true;
+    case 'comic-revise': {
+      const comic=byId('tasks',id)?.comic;
+      const needsChanges=comic?.phase==='needs_changes';
+      modal(needsChanges?'继续修改画稿':'提出修改',form('comic-revise',
+        field('修改要求',textarea('feedback','例如：末格请让男主再低一点头，两人的视线要相交。',needsChanges?(comic.feedback || comic.reviewNote || ''):'',4)),
+        '修改并重新审稿',`data-id="${e(id)}" data-image="${e(el.dataset.image)}"`));
+      return true;
+    }
+    case 'worker-configure': {
+      const w=byId('workers',id);
+      if(!w || w.dismissedAt) throw new Error('仅可为在岗员工设置模型。');
+      modal('设置员工模型',form('worker-configure',`<p><strong>${e(employeeLabel(w))}</strong> · ${e(engineName(w.engine))}</p>`+modelFields(w.engine,w.model,w.reasoningEffort,w.engine==='deepseek'?w.deepseek:w)+
+        '<small>模型设置从下一次派发起生效。'+(w.engine==='deepseek'?'连接参数在任务开始执行时读取。':'')+'</small>','保存设置',`data-id="${e(id)}"`));
+      return true;
+    }
+    case 'task-pm':
+      modal('项目经理拆单',form('pm',field('需求',textarea('brief','写下目标、素材和预期交付')),'生成分工草案')); return true;
+    case 'task-manual':
+      if(!workers().length) throw new Error('先添加一名员工，即可为其安排任务。');
+      modal('手动创建工单',form('manual',field('标题',input('title','工单标题'))+field('简报',textarea('brief','目标与交付要求'))+itemsEditor(),'保存草案')); return true;
+    case 'task-dispatch': {
+      const t=byId('tasks',id);
+      if(!t) return true;
+      modal('确认分工并派发',form('dispatch',`<p class="copy">${e(t.title)}</p>`+itemsEditor(t.items||[]),'派发给员工',`data-id="${e(id)}"`)); return true;
+    }
+    case 'meeting-finalize':
+      modal('定稿并派发',form('finalize',field('定稿结论',textarea('brief','写下最终决定与交付要求'))+itemsEditor(),'确认派发',`data-id="${e(id)}"`)); return true;
+    case 'art-propose':
+      modal('提交美术申请',form('propose',field('画面描述',textarea('prompt','描述用途与画面要求。批准后由 Codex 美术工位出图。','',4)),'提交申请',`data-id="${e(id)}"`)); return true;
+    case 'file': openFile(byId('artifacts',id)); return true;
+    case 'file-import':
+      modal('导入本地文件',form('import',field('选择文件','<input type="file" name="file" required><small>每个文件最大 12 MiB。</small>'),'导入项目')); return true;
+    case 'file-adopt': {
+      const a=byId('artifacts',id);
+      if(!a) return true;
+      const hint=sharedWorkspaceEnabled()?'<small>交接后的成果会保存到 <code>Shared/Workspace</code>，DeepSeek 的文字交付由工作站代存。</small>':'';
+      modal('采纳与交接',form('adopt',`<p class="copy">${e(artifactPath(a))}</p>`+field('交接给',`<select name="workerId"><option value="">仅采纳到项目</option>${getWorkerOptions()}</select>`)+hint,'确认',`data-id="${e(id)}"`)); return true;
+    }
+    case 'file-restore': {
+      const a=byId('artifacts',id);
+      const target=a.shared?'共享工程 Shared/Workspace':employeeLabel(byId('workers',a.workerId))+' 的个人工位';
+      modal('恢复文件版本',form('restore',`<p>将「${e(a.name)}」写回${e(target)}，替换该位置的当前文件。</p>`,'恢复版本',`data-id="${e(id)}"`)); return true;
+    }
+    case 'reference': referenceDialog(id); return true;
+    default: return false;
+  }
+}
+const referenceLimitMessage='每条消息最多可附 32 个文件，含本地附件。';
+function canReferenceFile(a,worker) {
+  return a && a.projectId===worker.projectId && !a.deleted &&
+    (worker.engine!=='deepseek' || (['text','html'].includes(a.kind) && a.size<=64000));
+}
+function referenceDialog(id) {
+  const worker=selected('workers',id);
+  if(!worker || worker.dismissedAt) throw new Error('该工位已不可用。');
+  const pageSize=30;
+  const normalize=value=>value.replaceAll('\\','/').toLowerCase();
+  const all=sortRecent(list('artifacts').filter(a=>canReferenceFile(a,worker)))
+    .map(file=>({file,path:normalize(artifactPath(file))}));
+  const chosen=new Set((refs.get(id)||[]).filter(key=>canReferenceFile(byId('artifacts',key),worker)));
+  const local=attachments.get(id).length;
+  modal('引用项目文件',form('refs',`
+    <input type="search" id="refs-search" placeholder="搜索文件名或路径" aria-label="搜索文件名或路径" autocomplete="off">
+    <div class="line"><small id="refs-count" role="status"></small><div class="actions">
+      <button type="button" class="small" id="refs-prev">上一页</button>
+      <button type="button" class="small" id="refs-next">下一页</button>
+    </div></div>
+    <div id="refs-list" class="cv-choices" role="group" aria-label="可引用的文件"></div>
+    <div class="line"><label class="choice"><input type="checkbox" id="refs-only">只看已选</label>
+      <small id="refs-selected" role="status"></small>
+    </div>`,'使用所选文件',`data-id="${e(id)}"`));
+  const picker=$('#dialog form[data-form=refs]');
+  // Keep edits on this dialog until confirmation, including off-page choices.
+  picker.referenceIds=chosen;
+  const search=$('#refs-search'), only=$('#refs-only'), rows=$('#refs-list');
+  const prev=$('#refs-prev'), next=$('#refs-next'), error=picker.querySelector('.form-error');
+  let matches=all, page=1;
+  function count() {
+    $('#refs-selected').textContent='已选 '+chosen.size+' 个'+(local?'，本地附件 '+local+' 个':'')+' · 上限 32 个';
+  }
+  function show(n) {
+    const pages=Math.max(1,Math.ceil(matches.length/pageSize));
+    page=Math.max(1,Math.min(n,pages));
+    const start=(page-1)*pageSize;
+    $('#refs-count').textContent=matches.length+' 个文件'+(pages>1?' · 第 '+page+' / '+pages+' 页':'');
+    prev.disabled=page===1;
+    next.disabled=page===pages;
+    rows.innerHTML=matches.slice(start,start+pageSize).map(({file})=>{
+      const path=artifactPath(file), folder=path.slice(0,path.lastIndexOf('/')+1);
+      return `<label class="choice" title="${e(path)}">
+        <input type="checkbox" name="artifact" value="${e(file.id)}" ${chosen.has(file.id)?'checked':''}>
+        <span><strong>${e(fileName(file))}</strong> <small>${e(timeOf(file.createdAt))}</small>
+          ${folder?'<small class="refs-folder">'+e(folder)+'</small>':''}</span>
+      </label>`;
+    }).join('') || `<p class="muted">${!all.length?'项目暂无可引用的交付文件。':only.checked && !chosen.size?'尚未选择文件。':'没有匹配的文件。'}</p>`;
+    rows.scrollTop=0;
+  }
+  function filter(n=1) {
+    const q=normalize(search.value.trim());
+    matches=all.filter(({file,path})=>(!only.checked || chosen.has(file.id)) && (!q || path.includes(q)));
+    show(n);
+  }
+  search.addEventListener('input',()=>filter());
+  search.addEventListener('keydown',ev=>{if(ev.key==='Enter' && !ev.isComposing) ev.preventDefault();});
+  only.addEventListener('change',()=>filter());
+  prev.addEventListener('click',()=>show(page-1));
+  next.addEventListener('click',()=>show(page+1));
+  rows.addEventListener('change',({target})=>{
+    if(target.checked && chosen.size+local>=32) {
+      target.checked=false;
+      error.textContent=referenceLimitMessage;
+      return;
+    }
+    error.textContent='';
+    if(target.checked) chosen.add(target.value);
+    else chosen.delete(target.value);
+    count();
+    if(only.checked) filter(page);
+  });
+  count();
+  show(1);
+  if(!matchMedia('(pointer: coarse)').matches) search.focus({preventScroll:true});
+}
+function fileBase64(file) {
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result).split(',')[1]||'');
+    reader.onerror=()=>reject(new Error('读取文件失败，请重新选择。'));
+    reader.readAsDataURL(file);
+  });
+}
+async function submitForm(el) {
+  const fd=new FormData(el);
+  const text=key=>String(fd.get(key)||'').trim();
+  const items=[...el.querySelectorAll('.item-editor')].map(row=>({workerId:row.querySelector('[name="item-worker"]').value,brief:row.querySelector('[name="item-brief"]').value.trim(),kind:row.querySelector('[name="item-kind"]').value})).filter(i=>i.workerId && i.brief);
+  const id=el.dataset.id, type=el.dataset.form;
+  if(type.startsWith('update-')) return updatesUI.submit(el,fd);
+  if(type.startsWith('sync-')) return syncUI.submit(el,fd);
+  if(type.startsWith('it-')) return imageTags.submit(type,el,fd);
+  if(['manual','dispatch','finalize'].includes(type) && !items.length) throw new Error('请添加至少一项员工分工。');
+  if(items.some(i=>i.kind==='art' && byId('workers',i.workerId)?.engine!=='codex')) throw new Error('CLI 出图任务请选择 Codex 员工。');
+  if(items.some(i=>i.kind==='shared' && !['codex','gemini'].includes(byId('workers',i.workerId)?.engine))) throw new Error('共享工程请选择 Codex 或 Gemini 员工。');
+  if(type==='chat'||type.startsWith('cv-')) return conversations.submit(el);
+  if(await peopleUI.submit(el)) return;
+  if(type==='room-open' || type==='room-say') {
+    const draft=text('text'), files=attachments.get(id), draftKey=el.querySelector('textarea').dataset.draft;
+    if(!draft && !files.length) throw new Error('请先写下你的发言或添加附件。');
+    const opening=type==='room-open';
+    const status=el.querySelector('[role=status]');
+    let result;
+    try {
+      const artifactIds=await attachments.upload(el,files);
+      status.textContent='正在发送…';
+      result=await post(opening?'meeting.open':'meeting.say',{
+        ...(opening?{projectId:id}:{meetingId:id}),text:draft || '请查看附件。',artifactIds
+      });
+    } catch(error) {
+      status.textContent='未发送，草稿已保留';
+      throw error;
+    }
+    attachments.remove(id,files);
+    const unsent=sessionStorage.getItem(draftKey) || '';
+    if(unsent.trim()===draft) sessionStorage.removeItem(draftKey);
+    if(opening && tab==='meetings' && id===projectId && meetingId===newRoom) {
+      meetingId=result.id;sessionStorage.setItem('alaya.meeting.'+projectId,meetingId);
+      attachments.move(id,meetingId);
+      if(unsent.trim() && unsent.trim()!==draft) {
+        sessionStorage.setItem(roomDraftKey(meetingId),unsent);
+        sessionStorage.removeItem(draftKey);
+      }
+    }
+    draw();
+    if(!opening && tab==='meetings' && meetingId===id) roomThread.latest();
+    return;
+  }
+  switch(type) {
+    case 'room-transfer':
+      await post('meeting.transfer',{meetingId:el.dataset.meeting,revision:Number(el.dataset.revision),runId:id,workerId:text('workerId')},'已提交转交请求');
+      break;
+    case 'comic-revise':
+      await post('comic.revise',{taskId:id,imageId:el.dataset.image,feedback:text('feedback')},'修改意见已交给美术');
+      break;
+    case 'worker-configure':await post('worker.configure',{workerId:id,...workerSettings(el)},'员工模型设置已保存');break;
+    case 'pm': taskId=(await post('task.draft',{projectId,brief:text('brief')},'已交给项目经理拆单')).id;sessionStorage.setItem('alaya.task.'+projectId,taskId); break;
+    case 'manual': taskId=(await post('task.create',{projectId,title:text('title'),brief:text('brief'),items},'工单草案已保存')).id;sessionStorage.setItem('alaya.task.'+projectId,taskId);break;
+    case 'dispatch': await post('task.dispatch',{taskId:id,items},'分工已派发');break;
+    case 'finalize':await post('meeting.finalize',{meetingId:id,brief:text('brief'),items},'会议结论已派发');break;
+    case 'propose':await post('art.propose',{workerId:id,prompt:text('prompt')},'美术申请已加入会话，等待批准');break;
+    case 'import': {
+      const file=fd.get('file');
+      if(!file || file.size>12*1024*1024) throw new Error('请选择 12 MiB 以内的文件。');
+      await post('project.import',{projectId,name:file.name,contentBase64:await fileBase64(file)},'文件已导入'); break;
+    }
+    case 'adopt':await post('artifact.adopt',{artifactId:id,...(text('workerId')?{workerId:text('workerId')}:{})},'文件已采纳');break;
+    case 'restore':await post('artifact.restore',{artifactId:id},'文件已恢复');break;
+    case 'refs': {
+      const chosen=[...el.referenceIds], worker=selected('workers',id);
+      if(!worker || worker.dismissedAt || chosen.some(key=>!canReferenceFile(byId('artifacts',key),worker))) {
+        throw new Error('工位或文件已变更，请重新选择引用文件。');
+      }
+      if(chosen.length+attachments.get(id).length>32) throw new Error(referenceLimitMessage);
+      refs.set(id,chosen);
+      break;
+    }
+    default: return;
+  }
+  $('#dialog').close(); draw();
+}
+const comicPhases={
+  storyboard:'策划正在编写分镜', drawing:'美术正在绘制', checking:'策划正在审稿',
+  ready:'等你验收', needs_changes:'策划要求继续修改', accepted:'已验收'
+};
+function comicStatus(task) {
+  if(task.status==='failed') return '制作中断';
+  return comicPhases[task.comic.phase] || '制作中';
+}
+function comicDetail(task) {
+  const comic=task.comic, image=byId('artifacts',comic.imageId);
+  const stage={storyboard:0,drawing:1,checking:2,needs_changes:2,ready:3,accepted:3}[comic.phase];
+  const steps=['分镜与对白','绘制漫画','看图审稿','成品验收'];
+  const progress=steps.map((name,index)=>{
+    const done=index<stage || comic.phase==='accepted';
+    return `<li class="${done?'done':index===stage?'current':''}" ${index===stage && !done?'aria-current="step"':''}>${e(name)}</li>`;
+  }).join('');
+  const runs=forTask('runs',task.id);
+  const failure=task.status==='failed' && [...runs].reverse().find(r=>failedRun(r)&&!r.retriedBy);
+  const imageAttribute=`data-image="${e(comic.imageId)}"`;
+  const canAccept=image && task.status==='review' && comic.phase==='ready';
+  const needsChanges=image && task.status==='changes' && comic.phase==='needs_changes';
+  let actions='';
+  if(canAccept) actions=button('comic-accept','验收这版漫画',task.id,'primary',imageAttribute)+button('comic-revise','提出修改',task.id,'',imageAttribute);
+  if(needsChanges) actions=button('comic-revise','继续修改画稿',task.id,'primary',imageAttribute);
+  const shownTitle=comic.phase==='drawing'?'上一版画稿':canAccept?'待验收画稿':comic.phase==='accepted'?'已验收漫画':'当前画稿';
+  const imageView=image ? `<figure class="comic-page">
+    <figcaption><strong>${shownTitle}</strong><span class="actions"><a href="${e(fileUrl(image.id))}" target="_blank" rel="noopener">打开原图</a><a href="${e(fileUrl(image.id))}?download=1" download>下载</a></span></figcaption>
+    <img src="${e(fileUrl(image.id))}" alt="${e(task.title)} · ${shownTitle}">
+  </figure>` : '';
+  const owners=`策划 · ${workerName(comic.plannerId)}　美术 · ${workerName(comic.artistId)}`;
+  const round=comic.round>0?`第 ${comic.round} 轮`:'';
+  const phaseText=task.status==='failed'?'制作中断':comicStatus(task);
+  const review=comic.reviewNote && ['ready','accepted','needs_changes'].includes(comic.phase)
+    ?section('策划审稿意见',`<p class="copy">${e(comic.reviewNote)}</p>`):'';
+  const feedback=comic.feedback && ['drawing','checking'].includes(comic.phase)
+    ?section('本次修改要求',`<p class="copy">${e(comic.feedback)}</p>`):'';
+  const issue=failure?`<div class="comic-issue"><strong>这一步未完成</strong><p class="copy">${e(failure.error || '可以重新运行这个步骤。')}</p>${button('run-retry','重试此步骤',failure.id)}</div>`:'';
+  const storyboard=comic.storyboard?`<details data-key="storyboard-${e(task.id)}"><summary>查看分镜与对白</summary><p class="copy">${e(comic.storyboard)}</p></details>`:'';
+  const records=runs.map(r=>`<div class="entry"><strong>${e(workerName(r.workerId))}</strong> · ${e({'comic-plan':'分镜与对白',art:'绘制漫画','comic-review':'看图审稿'}[r.kind] || r.kind)}${runDetails(r)}</div>`).join('');
+  return `<div class="panel-body comic-task"><div class="line"><h2>${e(task.title)}</h2><span class="badge ${canAccept||needsChanges||failure?'attention':''}">${e(phaseText)}</span></div>
+    <p class="copy">${e(task.brief)}</p><ol class="comic-steps" aria-label="制作进度">${progress}</ol>
+    <p class="metadata">${e(owners)}${round?'　'+e(round):''}</p>
+    ${issue}${imageView}${feedback}${review}
+    ${needsChanges?'<p class="copy">本轮自动返修已结束。你可以补充修改要求，继续交给美术和策划处理。</p>':''}
+    ${actions?`<div class="actions comic-decisions">${actions}</div>`:''}
+    ${storyboard}<details data-key="comic-runs-${e(task.id)}"><summary>制作记录</summary>${records}</details></div>`;
+}
+function tasksView() {
+  const all=sortRecent(projectRows('tasks')), t=selected('tasks',taskId);
+  const nav=all.map(x=>`<button class="row-select ${x.id===taskId?'current':''}" data-action="task-open" data-id="${e(x.id)}"><strong>${e(x.title || '项目工单')}</strong><small>${x.workflow==='comic'?'漫画 · '+e(comicStatus(x)):e(statusText[x.status] || x.status)+' · '+(x.items||[]).length+' 项分工'}</small></button>`).join('');
+  const taskList=panel('项目工单',`<div class="rows">${nav || empty('暂无工单')}</div>`,`<span class="tally">${all.length}</span>`);
+  if(t?.workflow==='direct') {
+    return '<div class="split">'+taskList+panel('工位任务','<div class="panel-body"><h2>'+e(t.title)+'</h2><p class="copy">'+e(t.summary||t.brief)+'</p><div class="actions">'+button('worker-open','进入工位',t.ownerId)+button('cv-detail','任务详情',t.id)+(t.meetingId?button('meeting-open','关联会议',t.meetingId):'')+'</div></div>')+'</div>';
+  }
+  if(t?.workflow==='meeting') {
+    const room=projectRows('meetings').find(m=>m.id===t.roomId || m.taskId===t.id);
+    const link=room?`<a class="link-button" href="/?meeting=${encodeURIComponent(room.id)}">回到协作会议</a>`:'';
+    return `<div class="split">${taskList}${panel('会议工单',`<div class="panel-body"><h2>${e(t.title)}</h2><p class="copy">${e(t.brief)}</p><div class="actions">${link}</div></div>`)}</div>`;
+  }
+  if(t?.workflow==='comic') return `<div class="split">${taskList}${panel('漫画工单',comicDetail(t))}</div>`;
+  const items=(t?.items||[]).map(i=>{
+    const run=runFor(i.runId);
+    const worker=byId('workers',i.workerId);
+    const shared=i.runId?run?.shared:i.kind==='shared' || sharedWorkspaceEnabled();
+    const location=shared?' <span class="badge active" title="Shared/Workspace">共享工程</span>':'';
+    return `<div class="entry"><div class="line"><span><strong>${e(employeeLabel(worker))}</strong>${location}</span>${badge(run?.status || i.status || 'draft')}</div><p class="copy">${e(i.brief)}</p>${run?runDetails(run):''}${run?list('approvals').filter(a=>a.runId===run.id && a.status==='pending').map(approvalCard).join(''):''}<div class="actions">${button('worker-open','进入工位',i.workerId,'small quiet')}</div></div>`;
+  }).join('');
+  const content=t?`<div class="panel-body"><div class="line"><h2>${e(t.title)}</h2>${badge(t.status)}</div><p class="copy">${e(t.brief)}</p>${section('分工与执行',items || '<small>尚未生成分工</small>')}${section('关联交付',forTask('artifacts',t.id).map(a=>button('file',artifactPath(a),a.id)).join(' ') || '<small>暂无产物</small>')}<div class="actions">${(t.status==='draft' || (t.status==='failed' && !t.items?.some(i=>i.runId)))?button('task-dispatch','编辑分工并派发',t.id,'primary'):''}${t.status==='review'?button('task-complete','确认验收',t.id,'primary'):''}${forTask('runs',t.id).filter(r=>!t.items?.some(i=>i.runId===r.id)).map(runDetails).join('')}</div></div>`:largeEmpty('从一句需求开始','让项目经理起草分工，或直接为员工创建工单。',button('task-manual','手动建单'));
+  return `<div class="split">${taskList}${panel('工单详情',content)}</div>`;
+}
+function legacyMeeting(m) {
+  const runs=projectRows('runs').filter(r=>r.meetingId===m.id || m.runIds?.includes(r.id));
+  const notes=runs.map(r=>{
+    const msgs=list('messages').filter(msg=>msg.runId===r.id && msg.role==='assistant');
+    return `<div class="entry"><div class="line"><h3>${e(workerName(r.workerId))}</h3>${badge(r.status)}</div>${msgs.map(msg=>`<p class="copy">${e(msg.content)}</p>`).join('')}${liveBubble(r)}${runDetails(r)}</div>`;
+  }).join('');
+  return panel('单轮联审记录',`<div class="panel-body"><div class="line"><h2>${e(m.title)}</h2>${badge(m.status)}</div><p class="metadata">参与员工 · ${e((m.workerIds||[]).map(workerName).join('、'))}</p>${section('本轮联审',notes || '<small>等待本轮执行结果</small>')}${m.taskId?button('task-open','查看派发工单',m.taskId):m.status==='ready'?button('meeting-finalize','定稿并派发',m.id,'primary'):''}</div>`);
+}
+function roomDraftKey(id) { return 'alaya.roomDraft.'+projectId+'.'+id; }
+function returnedToOwner(m) {
+  if(!m?.parentId) return false;
+  const task=byId('tasks',m.parentId);
+  return task?.meetingId!==m.id || (m.assistance && task.returnedRevision===m.revision);
+}
+function roomComposer(m,omitDraft=false) {
+  const p=byId('projects',projectId);
+  if(syncUI.readOnly()) return '<p class="panel-body">本机当前只读，可在项目同步中查看交接状态。</p>';
+  if(p?.blockedReason) return '<p class="panel-body">项目经理恢复可用后可以继续协作。</p>';
+  if(returnedToOwner(m)) {
+    const task=byId('tasks',m.parentId);
+    return '<div class="panel-body">本次协助已交回原负责人。 '+button('worker-open','进入工位',task?.ownerId)+'</div>';
+  }
+  const formName=m?'room-say':'room-open', id=m?.id || projectId;
+  const draftKey=roomDraftKey(m?.id || newRoom);
+  const label=m ? '向会议发言' : '这次要一起完成什么？';
+  const hint=m ? '补充要求、调整分工，或告诉大家交付需要怎样修改…' : '例如：请策划设计新手关卡，游戏程序实现原型，测试员工核对通关流程，最后给我验收。';
+  const disabled=busyActions.has('form:'+formName+':'+id);
+  return `<form class="room-composer ${m?'':'first-post'}" data-form="${formName}" data-id="${e(id)}">
+    ${m?.coordinationError?button('room-resume-coordination','只重试协调',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}
+    <label for="room-text">${label}</label>
+    ${sharedWorkspaceEnabled(p)?'<small>新分工在 <code>Shared/Workspace</code> 中依次执行，DeepSeek 的文字交付由工作站代存。</small>':''}
+    ${attachments.tray(id)}
+    <textarea id="room-text" name="text" rows="${m?3:5}" maxlength="16000" placeholder="${e(hint)}" data-draft="${e(draftKey)}" ${attachments.get(id).length?'':'required'}>${omitDraft?'':e(sessionStorage.getItem(draftKey)||'')}</textarea>
+    <div class="line"><div class="actions">${attachments.picker(id)}<small role="status">可拖入文件 · Ctrl + Enter 发送</small></div>
+      <button class="primary" type="submit" ${disabled?'disabled':''}>${m?'发送':'开始协作'}</button></div><p class="form-error" role="alert"></p>
+  </form>`;
+}
+function canAdjustRoom(m) {
+  return data.capabilities?.meetingTransfer && m && ['working','failed'].includes(m.status) && !m.adjustmentId && !m.needsCheck &&
+    !m.stoppingIds?.length && !returnedToOwner(m) && !byId('projects',m.projectId)?.blockedReason;
+}
+function canTransfer(m,r) {
+  return canAdjustRoom(m) && r?.roomRole==='worker' && m.activeRunIds?.includes(r.id) &&
+    !r.superseded && !r.retriedBy && !r.unconfirmed && !r.recoveryError && (activeRun(r) || failedRun(r));
+}
+function roomTransferDialog(id) {
+  const m=selected('meetings',meetingId), r=runFor(id);
+  if(!canTransfer(m,r)) throw new Error('分工状态已更新，请查看最新进度。');
+  const files=(r.artifactIds || []).map(id=>byId('artifacts',id)).filter(Boolean);
+  const review=r.kind==='room-review';
+  const codexOnly=r.kind==='art' || r.visualReview || (review && files.some(a=>a.kind==='image'));
+  const choices=workers().filter(w=>{
+    if(!driverReady(w) || w.id===r.workerId || (m.assistance && w.id===m.requesterId)) return false;
+    if(codexOnly && w.engine!=='codex') return false;
+    if(w.engine==='deepseek' && files.some(a=>!['text','html'].includes(a.kind) || a.size>64000)) return false;
+    if(review && files.some(a=>a.workerId===w.id)) return false;
+    if(review && m.reviewerIds?.includes(r.workerId) && m.reviewerIds.includes(w.id)) return false;
+    return true;
+  });
+  if(!choices.length) throw new Error('当前项目没有可接替这项分工的员工。请先到员工工位添加或配置合适的员工。');
+  const original=employeeLabel(byId('workers',r.workerId));
+  const inputs=files.length?`<details><summary>随分工转交的附件（${files.length}）</summary><p class="copy">${files.map(a=>e(fileName(a))).join('、')}</p></details>`:'';
+  const pending=m.entries.some(entry=>entry.pending && entry.artifactIds?.length)
+    ?'<small>若待处理的发言已指明这次转交，该发言中的附件也会一并发送。</small>':'';
+  const warning=activeRun(r)?'若原步骤仍在执行，工作站会先停止它，并将原工作目录中的文件恢复到本步骤开始前。':'';
+  modal('转交会议分工',form('room-transfer',
+    `<div class="room-transfer-brief"><strong>${e(original)}</strong><p class="copy">${e(r.displayPrompt)}</p></div>`+
+    inputs+pending+field('接替员工',`<select name="workerId" required><option value="" disabled selected>请选择接替员工</option>${getWorkerOptions('',choices)}</select>`)+
+    `<p>${warning}接替员工将按原要求重新执行这项分工。其他员工继续工作。</p>`,
+    '确认转交',`data-id="${e(r.id)}" data-meeting="${e(m.id)}" data-revision="${e(m.revision)}"`));
+}
+function roomTeam() {
+  const staff=workers();
+  return panel('项目员工',`<div class="room-side-body">${staff.map(w=>{
+    const unavailable=!driverReady(w);
+    return `<div class="room-member"><strong>${e(w.name)}</strong>${employeeNo(w)}<small>${e(engineName(w.engine))}${unavailable?' · 未接入':''}</small><p>${e(w.role)}</p></div>`;
+  }).join('') || '<small>项目暂无员工</small>'}</div>`);
+}
+function roomRuns(m) {
+  const ids=new Set(m.runIds);
+  return projectRows('runs').filter(r=>!r.retriedBy && (r.roomId===m.id || ids.has(r.id))).reverse();
+}
+function roomProgress(m) {
+  const runs=roomRuns(m);
+  const upgrade=!data.capabilities?.meetingTransfer && ['working','failed'].includes(m.status)
+    ?'<p class="copy" role="status">当前服务仍是旧版。请等运行中的工作结束后重启工作站，再使用「转交」和「重新处理」。</p>':'';
+  const current=new Set(m.activeRunIds);
+  const jobs=runs.filter((r,i)=>i<6 || current.has(r.id) || activeRun(r)).map(r=>roomStep(m,r)).join('');
+  const all=runs.length?button('rt-steps','执行清单 · '+runs.length,m.id,'small','aria-haspopup="dialog"'):'';
+  return panel('执行进度','<div class="room-side-body">'+upgrade+(jobs || '<small>正在安排分工</small>')+'</div>',all);
+}
+function roomStep(m,r,history=false) {
+    const label=r.adjustment?'主持人判断（只读）':r.roomRole==='coordinator'?'协调分工':workerName(r.workerId);
+    const status=r.adjustment && failedRun(r)?'<span class="badge attention">判断未完成</span>':badge(runStatus(r));
+    const transfer=!history && canTransfer(m,r)?button('room-transfer','转交',r.id,'small',`aria-haspopup="dialog" title="转交${e(label)}的这项分工"`):'';
+    const retry=failedRun(r) && m.status==='failed' && m.activeRunIds?.includes(r.id) && r.roomRevision===m.revision;
+    const issue=runFeedback(r) || (retry?`<p class="copy">${e(r.error || '')}</p>`:'');
+    const waiting=r.status==='waiting' && list('approvals').some(a=>a.runId===r.id && a.kind==='unity-build' && a.status==='pending');
+    return `<div class="room-step" data-run="${e(r.id)}"><div class="line"><strong>${e(label)}${r.shared?' · 共享工程':''}</strong><div class="actions">${status}${transfer}</div></div>
+      ${r.displayPrompt?`<p class="room-step-title">${e(r.displayPrompt)}</p>`:''}
+      ${waiting?'<p class="copy">Unity 构建申请待确认，请到该员工的工位查看审批。</p>':''}
+      ${runActivity(r)}${runTimingDetails(r)}${issue}${retry && !history?button('run-retry','重试此步骤',r.id):''}</div>`;
+}
+function meetingList() {
+  const all=sortRecent(projectRows('meetings'));
+  const nav=all.map(x=>`<button class="row-select ${x.id===meetingId?'current':''}" data-action="meeting-open" data-id="${e(x.id)}"><strong>${e(x.title || '协作会议')}</strong><small>${x.mode==='collaboration'?'':'单轮联审 · '}${e(statusText[x.status]||x.status)}</small></button>`).join('');
+  return panel('项目会议',`<div class="rows">${nav || empty('暂无会议')}</div>`,`<span class="tally">${all.length}</span>`);
+}
+function meetingsView() {
+  const meetings=meetingList(), m=selected('meetings',meetingId);
+  if(m) return `<div class="split">${meetings}${legacyMeeting(m)}</div>`;
+  const center=panel('新协作会议',`<div class="room-start"><p>把目标、交付物和分工写在第一条发言里。可以直接点名员工，也可以让项目经理安排。</p>${roomComposer(null)}</div>`);
+  return `<div class="room-layout"><aside class="room-nav">${meetings}</aside>${center}<aside class="room-sidebar">${roomTeam()}</aside></div>`;
+}
+function workflowLink(a) {
+  const room=projectRows('meetings').find(m=>m.mode==='collaboration' && m.taskId===a.taskId);
+  if(room) return `<a class="link-button small" href="/?meeting=${encodeURIComponent(room.id)}">查看协作会议</a>`;
+  return byId('tasks',a.taskId)?.workflow==='comic'
+    ? `<a class="link-button small" href="/?task=${encodeURIComponent(a.taskId)}">查看漫画工单</a>`
+    : '';
+}
+function fileCard(a) {
+  const cover=a.kind==='image'?`<img class="file-cover" src="${e(fileUrl(a.id))}" alt="" loading="lazy">`:`<div class="file-type">${e((a.name.split('.').pop() || a.kind).slice(0,12).toUpperCase())}</div>`;
+  const action=workflowLink(a) || (a.deleted?'<span class="badge">删除前快照</span>':a.adopted?'<span class="badge active">已采纳</span>':button('file-adopt','采纳与交接',a.id,'small quiet'));
+  return `<article class="file-card">${cover}<h3 class="filename">${e(fileName(a))}</h3><small>${a.shared?'共享工程 · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}</small><div class="actions">${button('file','预览',a.id)}${action}</div></article>`;
+}
+async function downloadWorkspace(id,el) {
+  // Check only on request. Let the browser stream the ZIP without buffering the game in JavaScript.
+  const url='/api/projects/'+encodeURIComponent(id)+'/workspace.zip';
+  el.disabled=true;
+  el.textContent='检查工程…';
+  try {
+    const response=await fetch(url,{method:'HEAD',cache:'no-store'});
+    if(response.status===404) return say('Shared/Workspace 中还没有可下载的工程文件。',true);
+    if(response.status===409) return say('共享工作区正在使用，请等任务或下载结束后重试。',true);
+    if(!response.ok) return say('无法打包工程，请检查共享工作区和文件访问权限。',true);
+    const link=document.createElement('a');
+    link.href=url;
+    link.download='';
+    link.click();
+  } catch {
+    say('无法连接工作站，请检查连接后重试。',true);
+  } finally {
+    el.disabled=false;
+    el.textContent='下载工程 ZIP';
+  }
+}
+function openFile(a) {
+  if(!a) return;
+  let preview;
+  const url=e(fileUrl(a.id));
+  if(a.kind==='image') preview=`<img class="preview" src="${url}" alt="${e(a.name)}">`;
+  else if(a.kind==='video' || a.kind==='audio') preview=`<${a.kind} class="preview" controls src="${url}"></${a.kind}>`;
+  else if(['html','text'].includes(a.kind)) preview=`<iframe title="${e(a.name)}" class="preview" sandbox src="${url}"></iframe>`;
+  else preview='<p class="empty">此文件可下载至本机查看。</p>';
+  const action=workflowLink(a) || (a.deleted?'':button('file-adopt',a.adopted?'转交员工':'采纳与交接',a.id));
+  modal(fileName(a),`${preview}<p class="metadata">${a.shared?e(artifactPath(a))+' · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}${a.adopted?' · 已采纳':''}</p><div class="section actions"><a class="link-button small" href="${url}?download=1" download>下载文件</a>${action}${button('file-restore','恢复这个版本',a.id)}</div>`);
+}
+function itemEditor(item={}) {
+  const previous=byId('workers',item.workerId);
+  const replacement=previous?.dismissedAt?`<option value="" disabled selected>请选择接替${e(previous.name)}的员工</option>`:'';
+  const options=replacement+getWorkerOptions(item.workerId);
+  return `<div class="item-editor">
+    <div class="line">
+      <select aria-label="执行员工" name="item-worker" required>${options}</select>
+      <select name="item-kind" aria-label="任务类型">
+        <option value="work">常规任务</option>
+        <option value="shared" ${item.kind==='shared'?'selected':''}>共享工程 · Shared/Workspace</option>
+        <option value="art" ${item.kind==='art'?'selected':''}>CLI 出图</option>
+      </select>
+      ${button('item-remove','移除','','small quiet')}
+    </div>
+    <small class="shared-hint" ${item.kind==='shared'?'':'hidden'}>派发后，所选 Codex 或 Gemini 员工可读写项目的 <code>Shared/Workspace</code> 目录。同一项目的共享工程任务依次执行。</small>
+    <textarea name="item-brief" required aria-label="员工任务" rows="2" placeholder="这位员工需要交付什么？">${e(item.brief||'')}</textarea>
+  </div>`;
+}
+function itemsEditor(initial=[]) {
+  const hint=sharedWorkspaceEnabled()?'<small>常规任务和 CLI 出图在 <code>Shared/Workspace</code> 中依次执行，DeepSeek 的文字交付由工作站代存。</small>':'';
+  return `<fieldset><legend>员工分工</legend>${hint}<div id="item-list">${(initial.length?initial:[{}]).map(itemEditor).join('')}</div><div class="actions">${button('item-add','＋ 增加分工','','small quiet')}</div></fieldset>`;
+}
+
+document.addEventListener('DOMContentLoaded',()=>{nav();poll();});

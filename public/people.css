@@ -1,0 +1,77 @@
+/* Project setup, staff profiles and knowledge dialogs share the workspace palette. */
+dialog:has(.people) { width:min(650px,calc(100vw - 26px)); max-height:92dvh; }
+dialog:has(.people) .dialog-heading { position:sticky; top:0; z-index:2; background:var(--surface); }
+.people { overflow-wrap:anywhere; }
+.people :is(input,textarea,select) { min-width:0; font-weight:400; }
+.people input[type=checkbox] { accent-color:var(--red); }
+.people .form-foot {
+  position:sticky; bottom:0; z-index:1; background:var(--surface); margin:0 -16px -16px; padding:12px 16px;
+}
+.people :where(.form,.people-stack,.people-step:not([hidden])) {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:12px;
+}
+.people .form > *, .people-stack > *, .people-step > * { min-width:0; }
+.people-step { margin:0; border:0; padding:0; }
+.people-steps {
+  display:grid; grid-template-columns:1fr 1fr; gap:8px;
+  margin:0; padding:0; list-style:none; counter-reset:phase;
+}
+.people-steps li {
+  border-top:3px solid var(--light-rule); padding-top:5px; color:var(--muted);
+  font-size:13px; counter-increment:phase;
+}
+.people-steps li::before { content:"0" counter(phase); margin-right:8px; font:12px/1.4 var(--mono); }
+.people-steps [aria-current] { border-color:var(--red); color:var(--red-dark); font-weight:bold; }
+.people-note, .people-draft {
+  border-left:3px solid var(--green); background:var(--paper); padding:9px 12px;
+  font-size:13px; color:var(--muted);
+}
+.people-note.alert { border-color:var(--red); color:var(--red-dark); }
+.people-draft:empty { display:none; }
+.people-draft button { margin-top:9px; }
+.people-actions { display:flex; align-items:flex-start; gap:10px; }
+.people-actions details { flex:1; min-width:0; }
+.people-actions:has(details[open]) { flex-direction:column; }
+.people-actions details[open] { width:100%; }
+.people-actions button { min-height:33px; }
+.people-expand { margin:0; }
+.people-expand[open] summary { margin-bottom:10px; }
+.people-expand summary { font-weight:600; }
+.people-save .folder-row { margin-block:7px; }
+.people-save small[role=status] { color:var(--green); }
+.people-checks { margin:0; }
+.people-checks label {
+  display:flex; align-items:flex-start; gap:6px;
+  border-top:1px solid var(--light-rule); font-size:13px; padding-block:8px;
+}
+.people-checks > small { display:block; margin-bottom:6px; }
+.people-checks .copy { display:block; margin:2px 0 0; }
+.people-flags { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); }
+.people-search { display:grid; grid-template-columns:minmax(0,1fr) minmax(96px,28%); gap:8px; }
+.people-list .entry { border-bottom-color:var(--rule); }
+.people-list .entry h3 { margin-top:4px; }
+.people-list .copy { font-size:13px; }
+.people-meta { font:12px/1.6 var(--sans); color:var(--muted); }
+.people-lesson { padding-left:12px; border-left:2px solid var(--green); margin:10px 0; }
+.people-lesson button { margin-top:7px; }
+.people-empty { padding:36px 0; text-align:center; color:var(--muted); }
+@media(min-width:800px) {
+  dialog:has(.people .people-step:not([hidden]) [data-profile], .people [data-form=worker]) {
+    width:min(886px,calc(100vw - 40px));
+  }
+  .people :is(.people-step:not([hidden]), [data-form=worker]):has(> [data-profile]) {
+    grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:22px; align-items:start;
+  }
+  .people :is(.people-step,[data-form=worker]) > :not([data-profile],.model-fields) { grid-column:1/-1; }
+  .people :is(.people-step,[data-form=worker]) > .model-row { gap:22px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .people [data-profile] [name=role] { min-height:96px; }
+  .people .model-fields .model-row { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .people .model-fields > .model-row { grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  .people [data-form=worker-profile] .people-actions .people-stack { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .people [data-form=worker-profile] .people-actions .people-stack > small { align-self:center; }
+}
+@media(max-width:480px) {
+  .people .model-row { grid-template-columns:minmax(0,1fr); }
+  .people fieldset:not(.people-step) { margin-inline:0; padding-inline:8px; }
+  .people .people-steps li { font-size:12px; }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "alaya",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=24"},
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "release:build": "node release/build-release.mjs",
+    "release:publish": "node release/publish.mjs"
+  }
+}

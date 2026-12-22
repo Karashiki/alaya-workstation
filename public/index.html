@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f4f1e9">
+  <meta name="application-name" content="Alaya">
+  <title>Alaya · 工作站</title>
+  <link rel="icon" href="/alaya.ico" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256">
+  <link rel="icon" href="/brand.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="/alaya.png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/people.css">
+  <link rel="stylesheet" href="/conversations.css">
+  <link rel="stylesheet" href="/usage.css">
+  <link rel="stylesheet" href="/library.css">
+  <link rel="stylesheet" href="/image-tags.css">
+  <link rel="stylesheet" href="/room-thread.css">
+  <link rel="stylesheet" href="/room-lists.css">
+  <link rel="stylesheet" href="/sync.css">
+  <link rel="stylesheet" href="/updates.css">
+  <script src="/app.js" defer></script>
+  <script src="/sync.js" defer></script>
+  <script src="/updates.js" defer></script>
+  <script src="/albums.js" defer></script>
+  <script src="/library.js" defer></script>
+  <script src="/image-tags.js" defer></script>
+  <script src="/room-thread.js" defer></script>
+  <script src="/room-lists.js" defer></script>
+  <script src="/attachments.js" defer></script>
+  <script src="/usage.js" defer></script>
+  <script src="/people.js" defer></script>
+  <script src="/conversations.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">跳至工作区</a>
+  <header class="mast">
+    <div class="brand"><img src="/brand.svg" width="48" height="48" alt=""><div><strong>Alaya</strong><span>AI WORKSTATION</span></div></div>
+    <div class="head-tools">
+      <label for="project" class="project-caption">当前项目</label>
+      <select id="project" aria-label="当前项目"><option>加载中</option></select>
+      <button id="project-folder" data-action="project-folder" aria-label="打开项目文件夹" hidden>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 19V5h6l3 3h9v3M3 19l3-8h17l-3 8z"/>
+        </svg>
+        <span>打开项目文件夹</span>
+      </button>
+      <button id="project-settings" data-action="project-settings" title="项目设置" aria-label="项目设置" hidden>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h3m5 0h10M3 18h11m5 0h2M3 12h7m5 0h6"/><circle cx="8.5" cy="6" r="2.5"/><circle cx="12.5" cy="12" r="2.5"/><circle cx="16.5" cy="18" r="2.5"/></svg>
+        <span>项目设置</span>
+      </button>
+      <button id="project-sync" data-action="sync-open" title="项目同步" aria-label="项目同步" aria-haspopup="dialog">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 10a9 9 0 0 1 15.5-4.2L21 9m0-6v6h-6M21 14a9 9 0 0 1-15.5 4.2L3 15m0 6v-6h6"/>
+        </svg>
+        <span>项目同步</span>
+      </button>
+      <button class="square" data-action="project-new" title="新建项目" aria-label="新建项目">＋</button>
+    </div>
+    <div class="local">
+      <span class="local-status"><i id="indicator"></i><span id="connection">连接中</span></span>
+      <button id="studio-settings" data-action="update-open" type="button" aria-label="工作站设置" title="工作站设置 · 版本与更新" aria-haspopup="dialog">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 2h4l.8 2.7 2 .9 2.6-1.1 2.1 3.6-2.1 1.8v4.2l2.1 1.8-2.1 3.6-2.6-1.1-2 .9L14 22h-4l-.8-2.7-2-.9-2.6 1.1-2.1-3.6 2.1-1.8V9.9L2.5 8.1l2.1-3.6 2.6 1.1 2-.9z"/>
+          <circle cx="12" cy="12" r="3.5"/>
+        </svg>
+        <span class="studio-caption">工作站设置</span>
+        <span id="studio-version"></span>
+      </button>
+    </div>
+  </header>
+  <nav id="nav" aria-label="项目导航"></nav>
+  <div id="sync-banner" role="status" hidden></div>
+  <main id="workspace" tabindex="-1" aria-busy="true"><div class="loading">正在连接本地工作站…</div></main>
+  <footer><span>Alaya</span><span>LOCAL WORKSPACE</span></footer>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <dialog id="dialog"><div class="dialog-heading"><h2 id="dialog-title"></h2><button class="square" data-action="modal-close" aria-label="关闭">×</button></div><div id="dialog-body"></div></dialog>
+</body>
+</html>

@@ -1,0 +1,314 @@
+'use strict';
+
+// The service owns update policy, validation and the startup check. Only contact
+// the loopback API here. Treat every field in GitHub release notes as plain text.
+const updatesUI=(()=>{
+  let state, back='', pending='', restarting, timer, generation=0, reloadNeeded=false;
+  const control=(op,label,cls='small',disabled=false,id='')=>button('update-'+op,label,id,cls,disabled?'disabled':'');
+  const visible=()=>$('#dialog').open && $('#update-root');
+  const version=value=>value?'v'+e(value):'—';
+  const message=(text,bad=false)=>text?`<p class="update-note${bad?' danger':''}" role="${bad?'alert':'status'}">${e(text)}</p>`:'';
+  const when=iso=>{
+    const d=new Date(iso);
+    return iso && !Number.isNaN(d.getTime())?d.getFullYear()+'/'+timeOf(iso):'';
+  };
+  const label=op=>op==='rollback'?'回退':'安装';
+  const latest=()=>state.history.find(item=>item.version===state.latest);
+  function block() {
+    if(state.mode==='development') return (state.dirty?'开发目录中有未提交的改动。':'当前是开发目录。')+'可在此查看发行版本，请通过 Git 更新源码。为保护本机改动，在线安装和回退已停用。';
+    if(state.dirty) return state.blockedReason || '本机程序有改动。请先核对并恢复原程序文件，再安装或回退。';
+    return state.blockedReason || '';
+  }
+  function disabled(op) {
+    if(!state || state.checking || state.installing || block()) return true;
+    return op==='install'?!state.available || !latest()?.downloadable:!state.rollbackVersion;
+  }
+  function header() {
+    const node=$('#studio-settings');
+    const tag=state?.version?'v'+state.version:'';
+    const hint=reloadNeeded?'请刷新':restarting || state?.installing?'正在更新':state?.available?'有新版本':'';
+    $('#studio-version').textContent=tag;
+    node.dataset.hint=hint;
+    node.title=`工作站设置 · 版本与更新 ${tag}${hint?' · '+hint:''}`;
+  }
+  function show(content) {
+    modal('工作站设置',`<div id="update-root">
+      <p id="update-progress" role="status"></p><div class="update-content form">${content}</div>
+    </div>`);
+    $('#dialog').scrollTop=0;
+  }
+  function busy(text) {
+    pending=text;
+    if(!visible()) return;
+    $('#update-progress').textContent=text;
+    $('#update-root .update-content').inert=!!text;
+  }
+  function source() {
+    const preview=state.channel==='preview';
+    return `<form class="form" data-form="update-configure" autocomplete="off">
+      <h3>更新来源</h3>
+      <div class="update-fields">
+        ${field('GitHub 私有仓库',`<input name="repo" placeholder="owner/repo" value="${e(state.repo)}" spellcheck="false" autocapitalize="off" maxlength="200">`)}
+        ${field('发布通道',`<select name="channel">
+          <option value="stable" ${preview?'':'selected'}>正式版</option>
+          <option value="preview" ${preview?'selected':''}>测试版</option></select>`)}
+      </div>
+      <small>请使用工作站程序专用的私有仓库，勿填写项目交接仓库或令牌。本机 Git 的 GitHub HTTPS 凭据需能读取该仓库的 Releases。</small>
+      <small id="update-preview" ${preview?'':'hidden'}>测试通道包含预发布版本。两台工作站建议使用同一通道。</small>
+      <div class="line"><label class="choice"><input type="checkbox" name="autoCheck" ${state.autoCheck?'checked':''}>启动时自动检查更新</label>
+        <button class="small" type="submit">保存设置</button></div>
+      <small id="update-unsaved" hidden>请保存设置后再检查更新。清空仓库并保存会关闭自动检查。</small>
+      <p class="form-error" role="alert"></p>
+    </form>`;
+  }
+  function sourceChanged(f) {
+    const repo=f.elements.repo.value.trim();
+    const auto=f.elements.autoCheck;
+    if(!repo) auto.checked=false;
+    auto.disabled=!repo;
+    const changed=repo!==state.repo || f.elements.channel.value!==state.channel || auto.checked!==state.autoCheck;
+    $('#update-preview').hidden=f.elements.channel.value!=='preview';
+    $('#update-unsaved').hidden=!changed;
+    for(const op of ['install','rollback','check']) {
+      const node=$('#update-root [data-action="update-'+op+'"]');
+      if(node) node.disabled=changed || (op==='check'?(!state.repo || state.checking || state.installing):disabled(op));
+    }
+  }
+  function description(item) {
+    const meta=[item.prerelease?'测试版':'正式版',when(item.publishedAt),item.size>0?(item.size/1048576).toFixed(2)+' MiB':'',
+      item.downloadable?'':'缺少可验证的更新包'].filter(Boolean);
+    return `<p class="metadata">${e(meta.join(' · '))}</p>
+      <p class="update-notes">${e(item.notes || '此版本没有发行说明。')}</p>`;
+  }
+  function history() {
+    const rows=state.history.map(item=>`<article><h3>${version(item.version)} ${e(item.title)}</h3>${description(item)}</article>`);
+    return `<details id="update-history"><summary>版本历史与发行说明 · ${rows.length}</summary>
+      ${rows.join('') || '<p class="muted">暂无发行记录。请配置仓库并检查更新。</p>'}
+    </details>`;
+  }
+  function resultNote() {
+    const r=state.result;
+    if(!r) return '';
+    const detail=r.ok?'已完成':`失败。${r.error || '请检查当前版本和更新日志。'}`;
+    return message(`${when(r.finishedAt)}　${label(r.action)} v${r.fromVersion} → v${r.toVersion} ${detail}`,!r.ok);
+  }
+  function release() {
+    const item=latest();
+    if(!state.available || !state.latest) return '';
+    return `<section class="update-release">
+      <div class="line"><h3>新版本 ${version(state.latest)}</h3>${control('install','下载并安装','primary',disabled('install'))}</div>
+      ${item?description(item):''}
+      ${!item?.downloadable?message('此版本没有可用的 Windows 更新包，请检查发布内容。',true):''}
+    </section>`;
+  }
+  function dashboard(note='') {
+    let summary='请先配置更新来源。';
+    if(state.installing) summary='正在更新程序，请保持工作站运行。';
+    else if(state.checking) summary='正在检查更新…';
+    else if(state.repo) {
+      if(state.error) summary='检查未完成';
+      else if(state.available) summary='发现新版本';
+      else if(state.latest) summary='没有更新的版本';
+      else summary=state.lastChecked?'此通道暂无可用版本':'尚未检查更新';
+    }
+    const locked=block();
+    show(`<section class="update-version">
+        <div class="line"><div><div class="eyebrow">当前版本</div><strong>${version(state.version)}</strong></div>
+          ${control('check',state.checking?'正在检查…':'检查更新','',!state.repo || state.checking || state.installing)}</div>
+        <div class="line"><span>${state.channel==='preview'?'测试':'正式'}通道 · ${summary}</span>
+          ${state.lastChecked?`<small>上次检查 ${e(when(state.lastChecked))}</small>`:''}</div>
+      </section>
+      <div class="form-error update-error" role="alert"></div>
+      ${message(note)}${message(state.error,true)}${resultNote()}${message(locked,!!state.dirty)}
+      ${release()}${source()}${history()}
+      ${state.rollbackVersion?`<div class="line"><div><h3>回退到 ${version(state.rollbackVersion)}</h3>
+        <small>使用上次在线更新前的本机程序备份</small></div>
+        ${control('rollback','一键回退','small destructive',disabled('rollback'))}</div>`:''}
+      <div class="form-foot"><small>${state.signer?'发布签名指纹 '+e(state.signer):''}</small>
+        ${back?button('sync-open','返回项目同步',back):''}
+        ${control('open','刷新状态','small quiet',false,back)}</div>`);
+    const f=$('#update-root form');
+    f.addEventListener('input',()=>sourceChanged(f));
+    sourceChanged(f);
+  }
+
+  function confirm(op) {
+    if(disabled(op)) return;
+    const rollback=op==='rollback', target=rollback?state.rollbackVersion:state.latest;
+    show(`<form class="form" data-form="update-${op}" data-id="${e(target)}">
+      <h3>${rollback?'回退程序版本':'下载并安装更新'} · ${version(state.version)} → ${version(target)}</h3>
+      <p>${rollback?'将恢复上次在线更新前的程序文件，项目数据仍保留当前状态。回退后可能无法接管较新版本的项目。':
+        `将从 ${e(state.repo)} 下载${latest().prerelease?'测试版':'正式版'}更新包，校验后更新本机程序。`}</p>
+      ${message('工作站将重启并刷新页面。请先保存未发送的草稿，等待运行中的任务结束，完成或暂停排队任务，确认项目交接已结束。',true)}
+      <p class="form-error" role="alert"></p>
+      <div class="form-foot">${control('open','取消','quiet',false,back)}
+        <button type="submit" class="primary">确认${label(op)}并重启</button></div></form>`);
+  }
+  function validate(data) {
+    if(!data?.version || !data.instance || !Array.isArray(data.history)) throw new Error('工作站返回的版本信息不完整，请刷新重试。');
+    return data;
+  }
+  async function read(timeout=15000) {
+    const res=await fetch('/api/updates',{cache:'no-store',signal:AbortSignal.timeout(timeout)});
+    if(!res.ok) throw new Error(`读取工作站版本失败（HTTP ${res.status}）。请确认本机服务版本。`);
+    return validate(await res.json());
+  }
+  function interrupted(err) {
+    return err instanceof TypeError || err?.name==='TimeoutError' || err?.name==='AbortError';
+  }
+  function failure(err) {
+    const text=interrupted(err)?'暂时无法连接本地工作站。请确认服务已启动，重新检查版本。':err.message;
+    if(!visible()) return say(text,true);
+    const error=$('#update-root .form-error');
+    if(!error) show(message(text,true)+control('open','重试','small',false,back));
+    else {
+      error.textContent=text;
+      error.scrollIntoView({block:'nearest'});
+    }
+  }
+  function setState(data,note='',background=false) {
+    const first=!state;
+    state=validate(data);
+    header();
+    // The server starts its optional GitHub check shortly after listening.
+    // Re-read local status once without initiating a second remote check.
+    if(first && state.autoCheck && !state.lastChecked && !state.error && !state.checking && !state.installing) {
+      setTimeout(()=>{
+        if(state.autoCheck && !state.lastChecked && !state.error && !pending && !restarting && !reloadNeeded) load(true);
+      },3500);
+    }
+    if(state.checking || state.installing) timer=setTimeout(()=>load(true),2000);
+    if(!visible()) return;
+    // A delayed startup result must not replace unsaved inputs or a confirmation.
+    if(background && !$('#update-unsaved')?.hidden) return;
+    dashboard(note);
+  }
+  async function load(background=false) {
+    clearTimeout(timer);
+    const ticket=++generation;
+    try {
+      const data=await read();
+      if(ticket===generation) setState(data,'',background);
+    } catch(err) {
+      if(ticket===generation) {
+        if(visible()) failure(err);
+        else if(!state) timer=setTimeout(()=>load(true),15000);
+      }
+    }
+  }
+  function open(id='') {
+    back=id;
+    if(reloadNeeded) return show(message('工作站已经重启。请保存草稿并刷新页面，以加载新版本。')+control('reload','刷新页面','primary'));
+    if(restarting) return waitingView(restarting.expired);
+    show(`<p role="status">${e(pending || '正在读取版本信息…')}</p>`);
+    if(!pending) return load();
+  }
+
+  function waitingView(expired=false) {
+    show(`<section class="form"><h3>${label(restarting.op)} ${version(restarting.version)}</h3>
+      ${expired?message('尚未确认重启结果。请查看工作站窗口和更新日志，确认服务已启动后继续检查。请勿重复安装。',true):
+        '<p role="status">正在等待本机服务重启，连接可能暂时中断。确认版本后将自动刷新页面。</p>'}
+      ${expired?control('wait','继续检查重启结果','primary'):'<small>关闭此窗口不会取消操作，重启后需手动刷新页面。</small>'}</section>`);
+  }
+  async function watchRestart() {
+    const current=restarting;
+    if(!current) return;
+    let data;
+    try { data=await read(3500); } catch { /* The old process releases the port during installation. */ }
+    if(current!==restarting) return;
+    const changed=data && data.instance!==current.instance;
+    const result=data?.result;
+    const finished=result && result.finishedAt!==current.lastResult && result.action===current.op && result.toVersion===current.version;
+    // The replacement server can start accepting requests before the worker
+    // records its health check. Give the receipt a chance to reach the new UI.
+    if(changed && !data.installing && data.version===current.version && !finished && !current.sawTarget) {
+      current.sawTarget=true;
+      timer=setTimeout(watchRestart,1500);
+      return;
+    }
+    if(changed && !data.installing && (data.version===current.version || finished)) {
+      state=data;
+      restarting=null;
+      reloadNeeded=true;
+      header();
+      if(visible()) {
+        sessionStorage.setItem('alaya.updateReturn','1');
+        location.reload();
+      } else say('工作站已重启，请保存草稿并刷新页面。');
+      return;
+    }
+    if(finished && !result.ok && !data.installing) {
+      restarting=null;
+      setState(data);
+      if(!visible()) say(result.error || '工作站更新未完成，请查看工作站设置。',true);
+      return;
+    }
+    if(Date.now()-current.started>120000) {
+      current.expired=true;
+      if(visible()) waitingView(true);
+      return;
+    }
+    timer=setTimeout(watchRestart,1500);
+  }
+  function restart(op,version) {
+    restarting={op,version,instance:state.instance,lastResult:state.result?.finishedAt,started:Date.now()};
+    header();
+    if(visible()) waitingView();
+    timer=setTimeout(watchRestart,1000);
+  }
+  async function run(op,fields={}) {
+    if(pending || restarting) return;
+    const deploy=op==='install'||op==='rollback';
+    clearTimeout(timer);
+    generation++;
+    const progress={configure:'正在保存设置…',check:'正在检查更新…',install:'正在下载并校验更新包…',rollback:'正在检查程序备份…'};
+    busy(progress[op]);
+    try {
+      const data=await requestAction('update.'+op,fields);
+      if(deploy) {
+        if(!data.restarting) throw new Error('未确认重启请求，请刷新状态后核对版本。');
+        restart(op,fields.version);
+      } else setState(data,op==='configure'?'已保存更新设置。':'');
+    } catch(err) {
+      if(deploy && interrupted(err)) restart(op,fields.version);
+      else {
+        failure(err);
+        if(state.checking || state.installing) timer=setTimeout(()=>load(true),2000);
+      }
+    } finally { busy(''); }
+  }
+  function click(action,id) {
+    if(action==='update-open') return open(id);
+    if(action==='update-reload') return location.reload();
+    if(action==='update-wait' && restarting?.expired) {
+      restarting.expired=false;
+      restarting.started=Date.now();
+      waitingView();
+      return watchRestart();
+    }
+    if(!state || pending || restarting) return;
+    if(action==='update-check') return run('check');
+    if(action==='update-install'||action==='update-rollback') return confirm(action.slice(7));
+  }
+  function submit(f,fd) {
+    const op=f.dataset.form.slice(7);
+    if(op==='configure') {
+      const repo=String(fd.get('repo') || '').trim();
+      if(repo && !/^(?:https:\/\/github\.com\/)?[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}\/?$/i.test(repo))
+        throw new Error('请填写 owner/repo 或 GitHub HTTPS 仓库地址，请勿附带密码、令牌或其他参数。');
+      return run('configure',{repo,channel:fd.get('channel'),autoCheck:!!repo && fd.has('autoCheck')});
+    }
+    if(!['install','rollback'].includes(op) || disabled(op) ||
+       f.dataset.id!==(op==='install'?state.latest:state.rollbackVersion)) {
+      throw new Error('可用版本已变化。请先刷新状态，再确认操作。');
+    }
+    return run(op,{version:f.dataset.id,confirmed:true});
+  }
+  document.addEventListener('DOMContentLoaded',()=>{
+    const returned=sessionStorage.getItem('alaya.updateReturn');
+    sessionStorage.removeItem('alaya.updateReturn');
+    if(returned) open();
+    else load();
+  });
+  return {click,submit};
+})();
