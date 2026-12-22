@@ -14,11 +14,13 @@ Windows 双击 `start.cmd`，或在项目目录运行 `node server.mjs`。需要
 
 ## 工作站版本与更新
 
-当前版本为 **Alaya 0.2.0**。新电脑请使用 `Alaya-Windows-0.2.0.zip`。已安装旧品牌 0.1.0 或 0.2.0 的电脑请使用 `Alaya-Update-Windows-0.2.0.zip` 手动原址更新一次，保留原安装路径和数据。
+当前版本为 **[Alaya 0.2.1](https://github.com/Karashiki/alaya-workstation/releases/tag/v0.2.1)**。官方程序仓库已公开，查询版本和下载更新无需登录 GitHub。
 
-点击顶部版本号打开「工作站设置」。两台电脑可以分别填写同一个程序专用 GitHub 私库 `owner/repo`，保存后点「检查更新」。默认选择正式版，启动检查可选，安装需要确认。没有绑定时仍可使用本地工作站。
+- 新电脑请下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.2.1/Alaya-Windows-0.2.1.zip)，解压后双击 `Alaya/start.cmd`。
+- **旧版及 Alaya 0.2.0 安装版需手动更新一次。** 0.2.0 只能读取私有仓库。请下载[原址更新包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.2.1/Alaya-Update-Windows-0.2.1.zip)，解压到原工作站之外。等任务和交接结束，停服并备份后运行 `update.cmd`，选择原安装目录。
+- 从 0.2.1 起，Windows 安装版可在「工作站设置 → 检查更新」查看本机版本、最新 Git 标签和最新发行版。只有已发布且提供更新 ZIP 和对应签名的更高版本才可安装。带 `.git` 的开发目录仍通过 Git 更新。
 
-Windows 安装包支持在线校验、备份、安装和重启。源码目录通过 Git 更新，设置页只查看发行记录。程序仓库与每个项目各自的交接仓库分开。接管时会检查项目数据格式、交接协议和最低程序版本，遇到不兼容请先更新相应设备，再刷新同步状态。
+新安装预填官方源 `Karashiki/alaya-workstation`。升级保留已有更新源和自动检查偏好。可点「恢复官方源」并保存，也可清空仓库并保存以关闭更新检查。**项目交接仍须为每个项目使用独立的 GitHub 私有仓库。**
 
 详见[双机更新、回退与发布流程](docs/workstation-updates.md)和[版本记录](CHANGELOG.md)。
 

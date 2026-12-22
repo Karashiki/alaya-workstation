@@ -13,15 +13,20 @@ const updatesUI=(()=>{
     return iso && !Number.isNaN(d.getTime())?d.getFullYear()+'/'+timeOf(iso):'';
   };
   const label=op=>op==='rollback'?'回退':'安装';
-  const latest=()=>state.history.find(item=>item.version===state.latest);
+  const installTarget=()=>state.history.find(item=>item.version===state.installVersion && item.downloadable);
+  const repoName=/^[a-z0-9][a-z0-9-]{0,38}\/(?!\.+$)[a-z0-9_.-]{1,100}$/i;
+  function releaseLink() {
+    if(!repoName.test(state.repo)) return '';
+    return `<a href="https://github.com/${e(state.repo)}/releases" target="_blank" rel="noopener noreferrer">在 GitHub 查看发行版 ↗</a>`;
+  }
   function block() {
-    if(state.mode==='development') return (state.dirty?'开发目录中有未提交的改动。':'当前是开发目录。')+'可在此查看发行版本，请通过 Git 更新源码。为保护本机改动，在线安装和回退已停用。';
+    if(state.mode==='development') return (state.dirty?'开发目录中有未提交的改动。':'当前是开发目录。')+'请通过 Git 更新源码。在线安装和回退仅适用于安装版。';
     if(state.dirty) return state.blockedReason || '本机程序有改动。请先核对并恢复原程序文件，再安装或回退。';
     return state.blockedReason || '';
   }
   function disabled(op) {
     if(!state || state.checking || state.installing || block()) return true;
-    return op==='install'?!state.available || !latest()?.downloadable:!state.rollbackVersion;
+    return op==='install'?!state.available || !installTarget():!state.rollbackVersion;
   }
   function header() {
     const node=$('#studio-settings');
@@ -46,14 +51,15 @@ const updatesUI=(()=>{
   function source() {
     const preview=state.channel==='preview';
     return `<form class="form" data-form="update-configure" autocomplete="off">
-      <h3>更新来源</h3>
+      <div class="line"><h3>更新来源</h3>
+        ${repoName.test(state.officialRepo)?control('official','恢复官方源','small quiet'):''}</div>
       <div class="update-fields">
-        ${field('GitHub 私有仓库',`<input name="repo" placeholder="owner/repo" value="${e(state.repo)}" spellcheck="false" autocapitalize="off" maxlength="200">`)}
+        ${field('GitHub 程序仓库',`<input name="repo" placeholder="owner/repo" value="${e(state.repo)}" spellcheck="false" autocapitalize="off" maxlength="200">`)}
         ${field('发布通道',`<select name="channel">
           <option value="stable" ${preview?'':'selected'}>正式版</option>
           <option value="preview" ${preview?'selected':''}>测试版</option></select>`)}
       </div>
-      <small>请使用工作站程序专用的私有仓库，勿填写项目交接仓库或令牌。本机 Git 的 GitHub HTTPS 凭据需能读取该仓库的 Releases。</small>
+      <small>公开仓库无需登录。使用私有仓库时，请先用本机 Git 登录有读取权限的 GitHub 账号。请勿填写令牌或项目交接仓库。</small>
       <small id="update-preview" ${preview?'':'hidden'}>测试通道包含预发布版本。两台工作站建议使用同一通道。</small>
       <div class="line"><label class="choice"><input type="checkbox" name="autoCheck" ${state.autoCheck?'checked':''}>启动时自动检查更新</label>
         <button class="small" type="submit">保存设置</button></div>
@@ -69,6 +75,8 @@ const updatesUI=(()=>{
     const changed=repo!==state.repo || f.elements.channel.value!==state.channel || auto.checked!==state.autoCheck;
     $('#update-preview').hidden=f.elements.channel.value!=='preview';
     $('#update-unsaved').hidden=!changed;
+    const official=$('#update-root [data-action=update-official]');
+    if(official) official.disabled=repo===state.officialRepo;
     for(const op of ['install','rollback','check']) {
       const node=$('#update-root [data-action="update-'+op+'"]');
       if(node) node.disabled=changed || (op==='check'?(!state.repo || state.checking || state.installing):disabled(op));
@@ -76,7 +84,7 @@ const updatesUI=(()=>{
   }
   function description(item) {
     const meta=[item.prerelease?'测试版':'正式版',when(item.publishedAt),item.size>0?(item.size/1048576).toFixed(2)+' MiB':'',
-      item.downloadable?'':'缺少可验证的更新包'].filter(Boolean);
+      item.downloadable===false?'缺少可验证的更新包':''].filter(Boolean);
     return `<p class="metadata">${e(meta.join(' · '))}</p>
       <p class="update-notes">${e(item.notes || '此版本没有发行说明。')}</p>`;
   }
@@ -93,13 +101,23 @@ const updatesUI=(()=>{
     return message(`${when(r.finishedAt)}　${label(r.action)} v${r.fromVersion} → v${r.toVersion} ${detail}`,!r.ok);
   }
   function release() {
-    const item=latest();
-    if(!state.available || !state.latest) return '';
+    const item=installTarget();
+    if(!state.available || !item) return '';
     return `<section class="update-release">
-      <div class="line"><h3>新版本 ${version(state.latest)}</h3>${control('install','下载并安装','primary',disabled('install'))}</div>
-      ${item?description(item):''}
-      ${!item?.downloadable?message('此版本没有可用的 Windows 更新包，请检查发布内容。',true):''}
+      <div class="line"><h3>更新包 ${version(item.version)}</h3>${control('install','下载并安装','primary',disabled('install'))}</div>
+      ${description(item)}
     </section>`;
+  }
+  function versionNotes() {
+    const notes=[];
+    if(state.tagWarning) notes.push(state.tagWarning);
+    else if(state.latestTag && !state.latest)
+      notes.push('当前通道只有 Git 标签，请等待发布带签名更新包的发行版。');
+    else if(state.latestTag && state.latestTag!==state.latest)
+      notes.push('Git 标签与发行记录不同，只有附带签名更新包的发行版可以在线安装。');
+    if(state.latest && !state.history.some(item=>item.version===state.latest && item.downloadable))
+      notes.push(`发行版 v${state.latest} 缺少可用的更新包或签名。`);
+    return message(notes.join(''));
   }
   function dashboard(note='') {
     let summary='请先配置更新来源。';
@@ -107,19 +125,25 @@ const updatesUI=(()=>{
     else if(state.checking) summary='正在检查更新…';
     else if(state.repo) {
       if(state.error) summary='检查未完成';
-      else if(state.available) summary='发现新版本';
-      else if(state.latest) summary='没有更新的版本';
-      else summary=state.lastChecked?'此通道暂无可用版本':'尚未检查更新';
+      else if(state.available) summary='发现可用更新';
+      else if(state.latest===state.version) summary='已是最新发行版';
+      else if(state.latest) summary='暂无可安装的更新';
+      else summary=state.lastChecked?'暂无发行版':'尚未检查更新';
     }
     const locked=block();
+    const visibility=state.visibility==='public'?'公开仓库':state.visibility==='private'?'私有仓库':'';
     show(`<section class="update-version">
-        <div class="line"><div><div class="eyebrow">当前版本</div><strong>${version(state.version)}</strong></div>
-          ${control('check',state.checking?'正在检查…':'检查更新','',!state.repo || state.checking || state.installing)}</div>
         <div class="line"><span>${state.channel==='preview'?'测试':'正式'}通道 · ${summary}</span>
-          ${state.lastChecked?`<small>上次检查 ${e(when(state.lastChecked))}</small>`:''}</div>
+          ${control('check',state.checking?'正在检查…':'检查更新','',!state.repo || state.checking || state.installing)}</div>
+        <dl class="update-numbers">
+          <div><dt>本机版本</dt><dd id="update-local">${version(state.version)}</dd></div>
+          <div><dt>最新发行版</dt><dd id="update-latest">${version(state.latest)}</dd></div>
+          <div><dt>最新 Git 标签</dt><dd id="update-tag">${version(state.latestTag)}</dd></div>
+        </dl>
+        ${state.repo?`<div class="line"><small>${e([visibility,state.lastChecked?'上次检查 '+when(state.lastChecked):''].filter(Boolean).join(' · '))}</small>${releaseLink()}</div>`:''}
       </section>
       <div class="form-error update-error" role="alert"></div>
-      ${message(note)}${message(state.error,true)}${resultNote()}${message(locked,!!state.dirty)}
+      ${message(note)}${message(state.error,true)}${resultNote()}${versionNotes()}${message(locked,!!state.dirty)}
       ${release()}${source()}${history()}
       ${state.rollbackVersion?`<div class="line"><div><h3>回退到 ${version(state.rollbackVersion)}</h3>
         <small>使用上次在线更新前的本机程序备份</small></div>
@@ -134,11 +158,11 @@ const updatesUI=(()=>{
 
   function confirm(op) {
     if(disabled(op)) return;
-    const rollback=op==='rollback', target=rollback?state.rollbackVersion:state.latest;
+    const rollback=op==='rollback', target=rollback?state.rollbackVersion:state.installVersion;
     show(`<form class="form" data-form="update-${op}" data-id="${e(target)}">
       <h3>${rollback?'回退程序版本':'下载并安装更新'} · ${version(state.version)} → ${version(target)}</h3>
       <p>${rollback?'将恢复上次在线更新前的程序文件，项目数据仍保留当前状态。回退后可能无法接管较新版本的项目。':
-        `将从 ${e(state.repo)} 下载${latest().prerelease?'测试版':'正式版'}更新包，校验后更新本机程序。`}</p>
+        `将从 ${e(state.repo)} 下载${installTarget().prerelease?'测试版':'正式版'}更新包，验证发布者签名后更新本机程序。`}</p>
       ${message('工作站将重启并刷新页面。请先保存未发送的草稿，等待运行中的任务结束，完成或暂停排队任务，确认项目交接已结束。',true)}
       <p class="form-error" role="alert"></p>
       <div class="form-foot">${control('open','取消','quiet',false,back)}
@@ -287,6 +311,15 @@ const updatesUI=(()=>{
       return watchRestart();
     }
     if(!state || pending || restarting) return;
+    if(action==='update-official' && repoName.test(state.officialRepo)) {
+      const form=$('#update-root [data-form=update-configure]');
+      if(form) {
+        form.elements.repo.value=state.officialRepo;
+        sourceChanged(form);
+        form.elements.repo.focus();
+      }
+      return;
+    }
     if(action==='update-check') return run('check');
     if(action==='update-install'||action==='update-rollback') return confirm(action.slice(7));
   }
@@ -294,12 +327,12 @@ const updatesUI=(()=>{
     const op=f.dataset.form.slice(7);
     if(op==='configure') {
       const repo=String(fd.get('repo') || '').trim();
-      if(repo && !/^(?:https:\/\/github\.com\/)?[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}\/?$/i.test(repo))
+      if(repo && !repoName.test(repo.replace(/^https:\/\/github\.com\//i,'').replace(/\/$/,'').replace(/\.git$/i,'')))
         throw new Error('请填写 owner/repo 或 GitHub HTTPS 仓库地址，请勿附带密码、令牌或其他参数。');
       return run('configure',{repo,channel:fd.get('channel'),autoCheck:!!repo && fd.has('autoCheck')});
     }
     if(!['install','rollback'].includes(op) || disabled(op) ||
-       f.dataset.id!==(op==='install'?state.latest:state.rollbackVersion)) {
+       f.dataset.id!==(op==='install'?state.installVersion:state.rollbackVersion)) {
       throw new Error('可用版本已变化。请先刷新状态，再确认操作。');
     }
     return run(op,{version:f.dataset.id,confirmed:true});

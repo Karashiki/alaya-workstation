@@ -10,12 +10,15 @@ import {join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {archiveName,signingMessage} from '../update-source.mjs';
+import {VERSION as current} from '../version.mjs';
 import {lead} from './team.mjs';
 
 const serve=process.argv[2]==='serve';
 const base=serve?process.argv[3]:realpathSync.native(mkdtempSync(join(tmpdir(),'alaya-e2e-')));
 const root=join(base,'Alaya'),dir=join(root,'.studio'),src=join(base,'src');
-const current='0.2.0',next='0.2.1',repo='test/program';
+const [major,minor,patch]=current.split(/[-+]/,1)[0].split('.');
+const bump=n=>[major,minor,Number(patch)+n].join('.');
+const next=bump(1),incomplete=bump(2),tagOnly=bump(3),repo='test/program';
 const zip=archiveName(next),asset=join(src,'dist',zip);
 const readJSON=file=>JSON.parse(readFileSync(file,'utf8'));
 
@@ -26,15 +29,21 @@ if(serve) {
   const {openSource}=await load('update-source');
   const files=[readFileSync(asset),readFileSync(asset+'.sig')];
   const assets=files.map((buf,i)=>({id:i+1,size:buf.length,name:zip+(i?'.sig':''),state:'uploaded'}));
-  const fetcher=async url=>{
+  let checks=0;
+  const fetcher=async (url,options)=>{
+    assert.equal(new Headers(options.headers).has('authorization'),false);
     const path=new URL(url).pathname;
-    if(path.endsWith('/program')) return Response.json({id:48,private:true,visibility:'private',full_name:repo});
-    if(path.endsWith('/releases')) return Response.json([{tag_name:'v'+next,body:'测试 <script>bad()</script>',assets}]);
+    if(path.endsWith('/program')) return Response.json({id:48,private:false,visibility:'public',full_name:repo});
+    if(path.endsWith('/tags')) return Response.json([{name:'v'+tagOnly},{name:'v'+next}]);
+    if(path.endsWith('/releases')) return Response.json(++checks===1?[]:[
+      {tag_name:'v'+incomplete,assets:[]},
+      {tag_name:'v'+next,body:'测试 <script>bad()</script>',assets}
+    ]);
     assert.match(path,/\/releases\/assets\/[12]$/);
     return new Response(files[Number(path.at(-1))-1]);
   };
   await runWorkstation({dir,port:0,open:args=>createServer({...args,availability:()=>({codex:true}),
-    updateOptions:{source:(repo,cwd)=>openSource(repo,cwd,{credentials:async()=>'test',fetcher})}})});
+    updateOptions:{source:(repo,cwd)=>openSource(repo,cwd,{credentials:async()=>assert.fail('公开源无需凭据'),fetcher})}})});
 } else {
   const {chromium}=createRequire(import.meta.url)(process.env.ALAYA_PLAYWRIGHT_PATH||'playwright');
   const project=dirname(import.meta.dirname);
@@ -98,13 +107,36 @@ if(serve) {
       console.log('启动和校验通过',version);
     };
     await page.locator('#studio-settings').click();
-    await page.locator('#update-root [name=repo]').fill(repo);
+    const field=page.locator('#update-root [name=repo]');
+    const official='karashiki/alaya-workstation';
+    assert.equal(await field.inputValue(),official);
+    await field.fill(repo);
+    await click('official');
+    assert.equal(await field.inputValue(),official);
+    await field.fill(repo);
+    assert.ok(await page.locator('[data-action=update-check]').isDisabled());
     await submit('configure');
     await click('check');
+    await page.locator('#update-tag').filter({hasText:'v'+tagOnly}).waitFor();
+    assert.equal(await page.locator('#update-latest').textContent(),'—');
+    assert.equal(await page.locator('[data-action=update-install]').count(),0);
+    const link=page.locator('#update-root a');
+    assert.equal(await link.getAttribute('href'),'https://github.com/'+repo+'/releases');
+    assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
+    await click('check');
     await page.locator('#update-root .update-release').waitFor();
+    assert.equal(await page.locator('#update-local').textContent(),'v'+current);
+    assert.equal(await page.locator('#update-latest').textContent(),'v'+incomplete);
+    assert.equal(await page.locator('#update-tag').textContent(),'v'+tagOnly);
+    assert.equal(await page.locator('.update-release h3').textContent(),'更新包 v'+next);
+    assert.match(await page.locator('#update-root').innerText(),/缺少可用的更新包或签名/);
     assert.equal(await page.locator('#update-root script').count(),0);
+    await page.setViewportSize({width:360,height:760});
+    assert.ok(await page.locator('#dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await page.setViewportSize({width:1366,height:870});
     if(process.env.ALAYA_TEST_SCREENSHOT) await page.screenshot({path:process.env.ALAYA_TEST_SCREENSHOT});
     await click('install');
+    assert.equal(await page.locator('[data-form=update-install]').getAttribute('data-id'),next);
     await submit('install');
     await wait(next);
     await api('action',{action:'project.create',name:'保留这个项目',pm:lead});

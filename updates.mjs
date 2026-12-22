@@ -6,7 +6,7 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,relative} from 'node:path';
 import {VERSION,compareVersions} from './version.mjs';
-import {openSource,releaseVersion,signer,sha256,archiveName} from './update-source.mjs';
+import {OFFICIAL_REPO,openSource,releaseVersion,signer,sha256,archiveName} from './update-source.mjs';
 import {repositoryName} from './sync-git.mjs';
 
 const exec=promisify(execFile);
@@ -108,16 +108,20 @@ export function createUpdates({root,dataDir,instance,port,stop,studio,store,sync
     ensure(!relative(home,realpathSync.native(home)) && !lstatSync(home).isSymbolicLink(),'更新目录包含链接');
   }
   const development=existsSync(join(root,'.git'));
-  let config={repo:'',channel:'stable',autoCheck:false},error='',checked=null,entries=[],busy=false,installing=false,
+  let config={repo:OFFICIAL_REPO,channel:'stable',autoCheck:false},error='',checked=null,entries=[],busy=false,installing=false,
     pending=false,closed=false,dirty=false,inspected=0,scan=null,scheduled;
+  let latestTag=null,tagWarning='',visibility=null;
   if(existsSync(home)) try {
     prepare();
     const options=jsonFile(prefs);
     if(options) config={repo:options.repo?repositoryName(options.repo):'',channel:options.channel==='preview'?'preview':'stable',
       autoCheck:options.autoCheck===true,repositoryId:options.repositoryId};
-  } catch {error='无法加载更新源，请检查本机更新配置';}
+  } catch {config.repo='';error='无法加载更新源，请检查本机更新配置';}
 
   function latest() {return entries.find(r=>r.downloadable);}
+  function clearResults() {
+    checked=null; entries=[]; latestTag=null; tagWarning=''; visibility=null;
+  }
   function previous() {
     const result=jsonFile(resultPath);
     const old=result?.ok?result:jsonFile(pointer);
@@ -149,22 +153,31 @@ export function createUpdates({root,dataDir,instance,port,stop,studio,store,sync
     await inspect();
     const {result,rollback}=previous();
     const top=latest();
+    const history=entries.slice(0,100);
+    if(top && !history.includes(top)) history[history.length-1]=top;
     return {instance,version:VERSION,repo:config.repo,channel:config.channel,autoCheck:config.autoCheck,
       mode:development?'development':'installed',dirty,blockedReason:blocked(),signer,checking:busy&&!installing,
-      installing,lastChecked:checked,error,latest:top?.version||null,available:!!top&&compareVersions(top.version,VERSION)>0,
-      history:entries.slice(0,100).map(({zip,signature,...item})=>item),rollbackVersion:rollback?.fromVersion||null,
+      installing,lastChecked:checked,error,officialRepo:OFFICIAL_REPO,visibility,latestTag,tagWarning,
+      latest:entries[0]?.version||null,installVersion:top?.version||null,available:!!top&&compareVersions(top.version,VERSION)>0,
+      history:history.map(({zip,signature,...item})=>item),rollbackVersion:rollback?.fromVersion||null,
       result:result && {ok:result.ok,fromVersion:result.fromVersion,toVersion:result.toVersion,action:result.action,
         error:result.error,finishedAt:result.finishedAt}};
   }
   async function check() {
-    ensure(config.repo,'请先填写工作站程序私有仓库');
+    clearResults();
+    ensure(config.repo,'请先填写工作站程序仓库');
+    ensure(!sync.usesRepo(config.repo),'程序仓库不能与项目交接仓库相同');
     const github=await source(config.repo,root);
     ensure(!config.repositoryId || github.id===config.repositoryId,'仓库身份已变化，请重新核对更新源');
     const releases=await github.list(config.channel);
+    // Tags may exist before a release is published. They never authorize an install.
+    try {latestTag=(await github.tags(config.channel))[0]||null;}
+    catch {tagWarning='暂时无法读取 Git 标签，仍可按发行记录检查更新。';}
     if(!config.repositoryId) {
       config.repositoryId=github.id;
       prepare(); save(prefs,config);
     }
+    visibility=github.visibility;
     entries=releases;
     checked=now();
     return github;
@@ -220,11 +233,11 @@ export function createUpdates({root,dataDir,instance,port,stop,studio,store,sync
       if(op==='configure') {
         const repo=data.repo?repositoryName(data.repo):'';
         ensure(['stable','preview'].includes(data.channel),'请选择更新通道');
-        ensure(!repo || !sync.usesRepo(repo),'工作站程序需要独立私库，不能使用项目交接仓库');
+        ensure(!repo || !sync.usesRepo(repo),'工作站程序需要独立仓库，不能使用项目交接仓库');
         const options={repo,channel:data.channel,autoCheck:!!repo && data.autoCheck===true};
         if(config.repo===repo) options.repositoryId=config.repositoryId;
         prepare(); save(prefs,options);
-        config=options;checked=null;entries=[];
+        config=options;clearResults();
       } else if(op==='check') await check();
       else if(op==='install'||op==='rollback') {
         installing=true;
