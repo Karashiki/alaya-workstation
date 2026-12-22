@@ -15,7 +15,7 @@ const archive=archiveName(release,fresh);
 const name=fresh?'Alaya':archive.slice(0,-4);
 const modules=('agents antigravity codex-child-usage codex-runtime comic deepseek desks execution-monitor folders gemini-tools gemini-usage host-catalog host-lookup image-delivery image-notes knowledge lifecycle meeting-sessions meeting-transfer meeting-usage models project-sync prompt-text providers provider-api provider-cli review-block room-context room run-timing secrets server store studio sync-git sync-snapshot unity-editor unity-stage unity-tool usage-report visual-inputs worker-policy zip').split(' ').map(s=>s+'.mjs');
 const assets=('albums.js app.js attachments.js brand.svg conversations.css conversations.js image-tags.css image-tags.js index.html library.css library.js people.css people.js room-lists.css room-lists.js room-thread.css room-thread.js style.css sync.css sync.js usage.css usage.js').split(' ').map(s=>'public/'+s);
-const allowed=[...modules,'version.mjs','update-key.mjs','update-source.mjs','updates.mjs','update-worker.mjs',
+const allowed=[...modules,'version.mjs','update-key.mjs','update-source.mjs','updates.mjs','update-worker.mjs','git-update.mjs',
   'package.json','start.cmd','stop.bat',...assets,'public/updates.js','public/updates.css','public/alaya.ico','public/alaya.png'];
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const json=data=>JSON.stringify(data,null,2)+'\r\n';

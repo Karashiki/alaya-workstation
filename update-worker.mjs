@@ -1,5 +1,6 @@
 // This helper runs from an isolated job directory, outside the installation.
-// It must be self-contained even while its installed copy is being replaced.
+// Git jobs bring their own verified copy of the Git helper. Neither mode
+// imports updater code from the checkout while it is being replaced.
 import {spawn} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {
@@ -220,23 +221,59 @@ async function install(job) {
   check(typeof installUpdate==='function','此更新包不支持在线安装。');
   return installUpdate(job);
 }
+function gitHelper(job) {
+  const helper=join(import.meta.dirname,'git-update.mjs');
+  check(job.git?.version===job.toVersion && hash(job.helperSha256) && digest(helper)===job.helperSha256,
+    'Git 更新助手或任务发生变化，请重新检查更新。');
+  return import(pathToFileURL(helper).href);
+}
+async function fastForward(job) {
+  const {root,dataDir,git}=job;
+  const {applyGit}=await gitHelper(job);
+  const lock=exclusive(dataDir);
+  let db;
+  try {
+    db=new DatabaseSync(regular(join(dataDir,'studio.sqlite')),{readOnly:true});
+    check(db.prepare('PRAGMA quick_check').get().quick_check==='ok','数据库完整性检查未通过，已停止更新。');
+    check(!db.prepare("SELECT 1 FROM records WHERE collection='runs' AND json_extract(data,'$.status') IN ('running','waiting') LIMIT 1").get(),
+      '有未完成的执行，已停止更新。');
+    const backupDir=join(dataDir,'Updates','git-'+randomUUID());
+    mkdirSync(backupDir,{mode:0o700});
+    await backup(db,join(backupDir,'studio.sqlite'));
+    writeFileSync(join(backupDir,'commits.json'),JSON.stringify({from:git.head,to:git.target}),{flag:'wx',flush:true});
+    await applyGit(root,git,{dataDir});
+    return {backupDir};
+  } finally {db?.close();lock.close();}
+}
 async function perform(job) {
   const {root,action,fromVersion,toVersion}=job;
-  check(action==='install' || action==='rollback','未知更新操作。');
+  const development=action==='git';
+  check(development || action==='install' || action==='rollback','未知更新操作。');
   check(Number.isInteger(job.port) && job.port>0 && job.port<=65535,'工作站端口无效。');
-  check(installed(root)===fromVersion && typeof toVersion==='string' && fromVersion!==toVersion,
+  check(installed(root)===fromVersion && typeof toVersion==='string' && (development || fromVersion!==toVersion),
     '当前版本与更新任务不匹配。');
   await waitForExit(job.parentPid);
   const before=signature(root);
   let receipt;
   try {
-    receipt=action==='install'?await install(job):await restore(job,job,fromVersion,toVersion);
-    check(receipt?.backupDir && hash(receipt.backupSha256),'未取得完整的程序备份。');
+    check(!!stat(join(root,'.git'))===development,'开发目录和安装目录的更新方式不匹配。');
+    if(development) receipt=await fastForward(job);
+    else {
+      receipt=action==='install'?await install(job):await restore(job,job,fromVersion,toVersion);
+      check(receipt?.backupDir && hash(receipt.backupSha256),'未取得完整的程序备份。');
+    }
     await launch(job,toVersion);
     return receipt;
   } catch(error) {
     if (error.occupied) throw error;
+    // Never reset a user's branch or replace their database after a pull.
+    if (development && receipt) throw new Error(error.message+' Git 已快进，请检查新提交和启动日志。更新前的数据库副本保存在数据目录的 Updates 下。');
     try {
+      if (development) {
+        const {inspectGit}=await gitHelper(job);
+        const current=await inspectGit(root);
+        check(current.head===job.git.head && current.branch===job.git.branch,'分支或提交已变化，请在 Git 中核对后再启动。');
+      }
       if (receipt) await restore(job,receipt,toVersion,fromVersion,true);
       check(before===signature(root),'程序文件已改变，无法安全启动原版。');
       // If another launcher won the race, do not try to stop or replace it.
@@ -258,6 +295,7 @@ function cleanup(file,job) {
     basename(file)!=='job.json' || basename(import.meta.filename)!=='update-worker.mjs') return;
   process.chdir(temp);
   const remove=path=>unlinkSync(regular(path));
+  if (job.action==='git') remove(join(folder,'git-update.mjs'));
   if (job.action==='install') {
     const bundle=regular(join(folder,'Alaya-Update-Windows-'+job.toVersion),true);
     const program=regular(join(bundle,'program'),true);
@@ -293,6 +331,7 @@ async function run(jobPath) {
   if(stat(result)) regular(result);
   const {action,fromVersion,toVersion}=job;
   let record={action,fromVersion,toVersion};
+  if(action==='git') Object.assign(record,{fromCommit:job.git?.head,toCommit:job.git?.target});
   try {record={...record,ok:true,...await perform(job)};}
   catch(error) {
     record={...record,ok:false,error:error.message.slice(0,1000)};

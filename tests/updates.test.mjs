@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {generateKeyPairSync,sign} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -412,15 +413,59 @@ test('检查后本地程序被修改，安装和回退都必须重新核对',asy
   assert.equal(readFileSync(join(root,'studio.mjs'),'utf8'),'user edit');
 });
 
-test('开发目录可以检查更新但禁止原址安装',async t=>{
-  const {configure,act,mock}=installation(t,{development:true});
-  await configure();
-  const checked=await act('check');
-  assert.equal(checked.mode,'development');
-  assert.equal(checked.available,true);
-  const before=mock.calls.length;
-  await assert.rejects(act('install',{version:checked.latest,confirmed:true}),/开发目录/);
-  assert.equal(mock.calls.length,before);
+test('开发目录的 Git 元数据无效时，不回退到发行包或接受网页指定的更新源',async t=>{
+  const {act,mock,settings,service}=installation(t,{development:true});
+  const state=await act('configure',{repo:'untrusted/source',channel:'preview',autoCheck:true});
+  assert.equal(state.mode,'development');
+  assert.ok(state.blockedReason);
+  assert.equal(state.autoCheck,true);
+  assert.equal(JSON.parse(readFileSync(settings,'utf8')).repo,OFFICIAL_REPO);
+  await assert.rejects(act('check'),/Git|开发目录/);
+  for(const op of ['install','rollback']) await assert.rejects(act(op,{version:'2.1.0',confirmed:true}),/开发目录/);
+  assert.equal((await service.state()).available,false);
+  assert.equal(mock.calls.length,0);
+});
+
+test('开发目录按已检查的提交确认，拒绝任务占用、目标变动、降级与项目交接仓库',async t=>{
+  const {root,service,act,mock}=installation(t,{development:true});
+  const remote=join(root,'data','upstream');
+  const git=(cwd,...args)=>execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.invalid',
+    '-c','commit.gpgSign=false','-c','core.hooksPath=/dev/null',...args],
+    {cwd,windowsHide:true,encoding:'utf8',timeout:15000}).trim();
+  git(root,'init','-q','-b','main');
+  writeFileSync(join(root,'server.mjs'),'// /api/health');
+  writeFileSync(join(root,'.gitignore'),'/data/\n');
+  git(root,'add','.');
+  git(root,'commit','-qm','base');
+  git(root,'clone','-q','--no-local',root,remote);
+  git(root,'remote','add','team',remote);
+  git(root,'config','branch.main.remote','team');
+  git(root,'config','branch.main.merge','refs/heads/main');
+  git(remote,'commit','--allow-empty','-qm','new');
+  const {git:plan,available,installVersion}=await act('check');
+  assert.equal(available,true);
+  assert.equal(installVersion,VERSION);
+  assert.equal(plan.upstream,'team/main');
+  assert.ok(!JSON.stringify(plan).includes('identity'));
+  const install=fields=>act('install',{version:VERSION,head:plan.head,target:plan.target,confirmed:true,...fields});
+  await assert.rejects(install({confirmed:false}),/确认/);
+  await assert.rejects(install({target:plan.head}),/确认/);
+  mock.idle=false;
+  await assert.rejects(install(),/当前任务/);
+  mock.idle=true;
+  git(remote,'commit','--allow-empty','-qm','moved');
+  await assert.rejects(install(),/已变化/);
+  writeFileSync(join(remote,'package.json'),JSON.stringify({name:'alaya',version:'0.0.1'}));
+  git(remote,'commit','-qam','older');
+  const older=await act('check');
+  assert.equal(older.available,false);
+  assert.match(older.blockedReason,/降级/);
+  git(root,'remote','set-url','team','https://github.com/Studio/Game.git');
+  assert.ok(await service.usesRepo('studio/game'));
+  await assert.rejects(act('check'),/项目交接仓库/);
+  assert.equal(git(root,'rev-parse','HEAD'),plan.head);
+  assert.equal(service.pending,false);
+  assert.equal(mock.calls.length,0);
 });
 
 test('没有安装确认、正在执行、交接中或队列未清空时都不得下载',async t=>{

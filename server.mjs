@@ -162,8 +162,10 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
         const data=await getBody(req);
         if(updates.pending) throw new InputError('工作站准备重启，请稍候',409);
         if(data.action.startsWith('update.')) return json(res,200,await updates.action(data));
-        if(['sync.bind','sync.join'].includes(data.action) && updates.repo && repositoryName(data.repo)===updates.repo)
-          throw new InputError('工作站程序仓库不能用于项目交接',409);
+        if(['sync.bind','sync.join'].includes(data.action)) {
+          if(await updates.usesRepo(repositoryName(data.repo))) throw new InputError('工作站程序仓库不能用于项目交接',409);
+          if(updates.pending) throw new InputError('工作站准备重启，请稍候',409);
+        }
         if(data.action.startsWith('sync.')) return json(res,200,await sync.action(data));
         if(data.action==='folder.pick') {
           if(picker) throw new InputError('请先完成当前的目录选择',409);
