@@ -9,7 +9,7 @@ function byId(key,id) {
   return indexes.get(rows).get(id);
 }
 const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const tabs = {meetings:['任务','TASKS'],workers:['团队','TEAM'],tasks:['手动工单','TICKETS'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES']};
+const tabs = {meetings:['任务','TASKS'],workers:['团队','TEAM'],tasks:['历史记录','HISTORY'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES']};
 const statusText = {stopping:'正在停止',replaced:'已替换',paused:'已暂停',assisting:'等待协作',planning:'协调分工',working:'员工执行中',clarify:'等你回复',queued:'排队中',running:'进行中',waiting:'待确认',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',drafting:'正在拆单',draft:'待派发',review:'待验收',pending:'待审批',approved:'已批准',rejected:'已拒绝',reviewing:'联审中',ready:'待定稿',dispatched:'已派发',idle:'空闲',waiting_approval:'待审批',done:'已完成'};
 const activeRun = r => r && ['queued','running','waiting','waiting_approval'].includes(r.status);
 const failedRun = r => r && !r.superseded && ['interrupted','cancelled','failed'].includes(r.status);
@@ -51,6 +51,7 @@ for(const key of Object.keys(sessionStorage)) {
 }
 let projectId = sessionStorage.getItem('alaya.project') || '';
 let tab = Object.hasOwn(tabs,sessionStorage.getItem('alaya.tab')) ? sessionStorage.getItem('alaya.tab') : 'meetings';
+if(tab==='tasks') tab='meetings';
 let workerId = '', taskId = '', meetingId = '';
 let linkedTaskId = new URL(location.href).searchParams.get('task');
 let linkedMeetingId = new URL(location.href).searchParams.get('meeting');
@@ -59,6 +60,24 @@ let ticket = 0, noticeTimer, isOnline = false, loaded=false;
 let composing = false;
 const drafts = new Map();
 const refs = new Map();
+const refPrefix='alaya.draftRefs.';
+for(const key of Object.keys(sessionStorage)) {
+  if(!key.startsWith(refPrefix)) continue;
+  try {
+    const ids=JSON.parse(sessionStorage.getItem(key));
+    if(Array.isArray(ids) && ids.length<=32 && ids.every(id=>typeof id==='string')) refs.set(key.slice(refPrefix.length),ids);
+  } catch { sessionStorage.removeItem(key); }
+}
+function saveRefs(id,ids) {
+  if(ids.length) {
+    sessionStorage.setItem(refPrefix+id,JSON.stringify(ids));
+    refs.set(id,ids);
+  } else {
+    sessionStorage.removeItem(refPrefix+id);
+    refs.delete(id);
+  }
+}
+const roomOutbox = new Map();
 const busyActions = new Set();
 const projectRows = key => list(key).filter(item => item.projectId === projectId);
 const sharedWorkspaceEnabled = (p=byId('projects',projectId)) => p?.settings?.sharedWorkspace===true;
@@ -87,9 +106,23 @@ function modal(title,body) {
 function form(type,body,label,extra='') {
   return `<form class="form" data-form="${type}" ${extra}>${body}<p class="form-error" role="alert"></p><div class="form-foot">${button('modal-close','取消','','quiet')}<button class="primary" type="submit">${e(label)}</button></div></form>`;
 }
+// Collect only task-list items in this project, even on other tabs. Avoid
+// walking chat history or counting a converted desk task a second time.
+function reviewKeys() {
+  const keys=new Set();
+  for(const m of projectRows('meetings')) {
+    if(m.status==='review') keys.add(m.treeKey||m.id);
+  }
+  for(const t of projectRows('tasks')) {
+    if(t.status==='review' && t.workflow==='direct' && !t.meetingId && !t.convertedRoomId) keys.add('desk-'+t.id);
+  }
+  return keys;
+}
+const reviewDot='<span class="review-dot" role="img" aria-label="有待验收任务" title="有待验收任务"></span>';
 function nav() {
   if(!projectId) { $('#nav').innerHTML=''; return; }
-  $('#nav').innerHTML=Object.entries(tabs).filter(([key])=>key!=='tasks').map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}</button>`).join('');
+  const pending=reviewKeys().size>0;
+  $('#nav').innerHTML=Object.entries(tabs).filter(([key])=>key!=='tasks').map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}${key==='meetings' && pending?reviewDot:''}</button>`).join('');
 }
 function assignDefaults() {
   if(!list('projects').length) {
@@ -97,6 +130,7 @@ function assignDefaults() {
     linkedMeetingId=linkedTaskId=null;
     drafts.clear();
     refs.clear();
+    roomOutbox.clear();
     attachments.clear();
     for(const key of Object.keys(sessionStorage)) if(key.startsWith('alaya.')) sessionStorage.removeItem(key);
   }
@@ -119,6 +153,7 @@ function assignDefaults() {
   }
   if(tab==='tasks') {
     const t=selected('tasks',taskId), target=taskTarget(t);
+    if(!t) tab='meetings';
     if(target){tab='meetings';meetingId=target;sessionStorage.setItem('alaya.meeting.'+projectId,target);sessionStorage.setItem('alaya.tab',tab)}
   }
   if (!byId('projects',projectId)) projectId=list('projects')[0]?.id || '';
@@ -175,7 +210,7 @@ function draw() {
   nav();
   const [label,english] = projectId ? tabs[tab] : ['工作项目','PROJECTS'];
   const newMeeting=button('meeting-new','＋ 新建任务','','primary');
-  const topActions = projectId ? ({workers:button('worker-new','＋ 添加员工')+newMeeting,tasks:button('task-manual','手动建单')+button('task-pm','让 PM 拆单')+newMeeting,meetings:button('tickets','手动工单')+(meetingId!==newRoom?newMeeting:''),art:'',delivery:''})[tab] : '';
+  const topActions = projectId ? ({workers:button('worker-new','＋ 添加员工')+newMeeting,tasks:newMeeting,meetings:meetingId!==newRoom?newMeeting:'',art:'',delivery:''})[tab] : '';
   if(!projectId || !['art','delivery'].includes(tab)) library.reset();
   const reason=byId('projects',projectId)?.blockedReason;
   const pending=projectId && peopleUI.pending();
@@ -186,7 +221,7 @@ function draw() {
   if(threaded) roomThread.render(room,heading);
   else if(desk) conversations.render(desk,heading);
   else {
-    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:tasksView,meetings:meetingsView,art:library.view,delivery:library.view})[tab]();
+    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:taskHistoryView,meetings:meetingsView,art:library.view,delivery:library.view})[tab]();
     $('#workspace').innerHTML=heading+body;
   }
   $('#workspace').setAttribute('aria-busy','false');
@@ -237,14 +272,15 @@ async function refresh(force=false) {
     collectionsTag=res.headers.get('X-Alaya-Collections') || '';
     stateTag=res.headers.get('ETag') || '';
     data=next;
+    isOnline=true;
     draw();
     loaded=true;
-    isOnline=true;
     $('#connection').textContent='本地已连接';
     $('#indicator').classList.add('online');
   } catch(err) {
     if(seq!==ticket) return;
     isOnline=false;
+    roomThread.offline();
     $('#connection').textContent='连接中断';
     $('#indicator').classList.remove('online');
     if(!loaded) $('#workspace').innerHTML=largeEmpty('暂时无法连接工作站',err.message,button('refresh','重新连接'));
@@ -628,13 +664,45 @@ function workersView(ctx) {
   const info=workInfo+dismissal+section('个人产物',products);
   return {members,inspector:`<div class="column-head"><h2>员工档案</h2></div><div class="scroll">${info}</div>`};
 }
+function fileReference({path,id}) {
+  const title=path?'复制本机文件路径':'复制此版本的本地链接';
+  return button('file-reference','引用',path || id,'small',`title="${title}" ${path?'data-workspace':''}`);
+}
+async function copyFileReference(id,el) {
+  const live=el.hasAttribute('data-workspace');
+  let value;
+  if(live) {
+    const root=byId('projects',projectId)?.workspace;
+    if(!root) throw new Error('无法获取项目目录');
+    value=[root,'Shared','Workspace',...id.split('/')].join(root.includes('\\')?'\\':'/');
+  } else {
+    value=new URL(fileUrl(id),location.origin).href;
+  }
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    window.prompt('无法自动复制，请手动复制以下引用',value);
+    return;
+  }
+  el.textContent='已复制';
+  clearTimeout(el.copyTimer);
+  el.copyTimer=setTimeout(()=>{el.textContent='引用';},1600);
+  say(live?'已复制文件路径':'已复制快照链接');
+}
 async function clickAction(action,id,el) {
+  if(action==='reference-image') return library.previewImage(id);
+  if(action==='reference-remove') {
+    const owner=el.form.dataset.id;
+    if(!roomOutbox.has(owner)) {
+      saveRefs(owner,(refs.get(owner)||[]).filter(key=>key!==id));
+      draw();
+      $('#room-text')?.focus({preventScroll:true});
+    }
+    return;
+  }
+  if(action==='file-reference') return copyFileReference(id,el);
   if(action.startsWith('tree-')) return taskTree.click(action,id,el);
   if(action.startsWith('member-')) return memberAction(action,id,el);
-  if(action==='tickets') {
-    tab='tasks';taskId=sortRecent(projectRows('tasks')).find(t=>!taskTarget(t))?.id||'';
-    sessionStorage.setItem('alaya.tab',tab);draw();return;
-  }
   if(action.startsWith('update-')) return updatesUI.click(action,id);
   if(action.startsWith('sync-')) return syncUI.click(action,id,el);
   if(action.startsWith('rt-')) return roomThread.click(action,id,el);
@@ -642,13 +710,6 @@ async function clickAction(action,id,el) {
   if(action.startsWith('it-')) return imageTags.click(action,id,el);
   if(action.startsWith('lib-')) return library.click(action,id);
   if(action.startsWith('attachment-')) return attachments.click(action,id,el.form);
-  if(action==='cv-detail' && tab==='tasks' && selected('tasks',id)?.ownerId) {
-    workerId=selected('tasks',id).ownerId;
-    tab='workers';
-    sessionStorage.setItem('alaya.tab',tab);
-    sessionStorage.setItem('alaya.worker.'+projectId,workerId);
-    draw();
-  }
   if(action.startsWith('cv-')) return conversations.click(action,id,el);
   if(await peopleUI.click(action,id,el)) return;
   if(actionDialog(action,id,el)) return;
@@ -678,8 +739,6 @@ async function clickAction(action,id,el) {
     case 'project-folder':await openFolder();break;
     case 'worker-folder':await openFolder(id);break;
     case 'deepseek-test':await probeConnection(el);break;
-    case 'item-add':$('#item-list').insertAdjacentHTML('beforeend',itemEditor());break;
-    case 'item-remove':el.closest('.item-editor')?.remove();break;
     case 'refresh':await refresh(true);break;
     case 'run-cancel':await post('run.cancel',{runId:id},'已申请停止运行');break;
     case 'run-retry':await post('run.retry',{runId:id},'已重新提交此步骤');break;
@@ -714,7 +773,7 @@ document.addEventListener('submit',async ev=>{
   }finally{
     busyActions.delete(key);
     if(submit) submit.disabled=false;
-    const current=$('form.room-composer, form.cv-composer');
+    const current=$('form.cv-composer');
     if(current && current.dataset.form===el.dataset.form && current.dataset.id===el.dataset.id) current.querySelector('button[type="submit"]').disabled=current.querySelector('textarea').disabled;
   }
 });
@@ -765,12 +824,6 @@ $('#dialog').addEventListener('input',ev=>{
 });
 $('#dialog').addEventListener('change',ev=>{
   const field=ev.target, form=field.form;
-  if(field.name==='item-kind' || field.name==='item-worker') {
-    const item=field.closest('.item-editor');
-    item.querySelector('.shared-hint').hidden=item.querySelector('[name=item-kind]').value!=='shared';
-    form.querySelector('.form-error').textContent='';
-    return;
-  }
   if(!['worker','worker-configure','project'].includes(form?.dataset.form)) return;
   if(field.name==='provider' || field.name==='engine') {
     const engine=form.elements.engine;
@@ -838,18 +891,6 @@ function actionDialog(action,id,el) {
         '<small>模型设置从下一次派发起生效。切换供应商或接入方式时，未提交的密钥将清空。</small>','保存设置',`data-id="${e(id)}"`));
       return true;
     }
-    case 'task-pm':
-      modal('项目经理拆单',form('pm',field('需求',textarea('brief','写下目标、素材和预期交付')),'生成分工草案')); return true;
-    case 'task-manual':
-      if(!workers().length) throw new Error('先添加一名员工，即可为其安排任务。');
-      modal('手动创建工单',form('manual',field('标题',input('title','工单标题'))+field('简报',textarea('brief','目标与交付要求'))+itemsEditor(),'保存草案')); return true;
-    case 'task-dispatch': {
-      const t=byId('tasks',id);
-      if(!t) return true;
-      modal('确认分工并派发',form('dispatch',`<p class="copy">${e(t.title)}</p>`+itemsEditor(t.items||[]),'派发给员工',`data-id="${e(id)}"`)); return true;
-    }
-    case 'meeting-finalize':
-      modal('定稿并派发',form('finalize',field('定稿结论',textarea('brief','写下最终决定与交付要求'))+itemsEditor(),'确认派发',`data-id="${e(id)}"`)); return true;
     case 'art-propose':
       modal('提交美术申请',form('propose',field('画面描述',textarea('prompt','描述用途与画面要求。批准后由 Codex 美术工位出图。','',4)),'提交申请',`data-id="${e(id)}"`)); return true;
     case 'file': openFile(byId('artifacts',id)); return true;
@@ -879,14 +920,58 @@ function referenceScope(id) {
   if(id===projectId || selected('meetings',id)) return {projectId,taskScope:true};
   return selected('workers',id);
 }
+function draftFile(key) {
+  if(key.startsWith('workspace:')) return {id:key,name:key.slice('workspace:'.length),shared:true,projectId,live:true};
+  return byId('artifacts',key);
+}
+function referenceThumb(file) {
+  if(!file || !(file.live?/\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(file.name):file.kind==='image')) return '';
+  const src=file.live?library.workspaceUrl(file.name):fileUrl(file.id);
+  return `<img class="ref-thumb" src="${e(src)}" loading="lazy" decoding="async" alt="">`;
+}
+function referenceChip(key) {
+  const file=draftFile(key), name=file?.name || '引用文件已不可用';
+  const thumb=referenceThumb(file);
+  const label=thumb?`<button type="button" class="small quiet ref-preview" data-action="${file.live?'reference-image':'file'}" data-id="${e(file.live?name:key)}" title="${e(artifactPath(file))}" aria-label="预览 ${e(name)}">${thumb}<span>${e(fileName(file))}</span></button>`:
+    file?.live?`<span title="发送时读取工作区文件">${e(name)}</span>`:button('file',name,key,'small quiet');
+  return `<span class="task-ref">${label}${button('reference-remove','×',key,'small quiet',`aria-label="移除引用 ${e(name)}"`)}</span>`;
+}
+function pasteReference(ev) {
+  const text=ev.clipboardData.getData('text/plain').trim();
+  if(!text || /[\r\n]/.test(text)) return;
+  const root=byId('projects',projectId)?.workspace;
+  const prefix=root?.replaceAll('\\','/')+'/Shared/Workspace/';
+  const path=text.replaceAll('\\','/');
+  let key;
+  if(root && path.startsWith(prefix)) {
+    const relative=path.slice(prefix.length);
+    if(relative.split('/').some(part=>!part || part==='.' || part==='..')) return;
+    key='workspace:'+relative;
+  } else {
+    const base=new URL(fileUrl(''),location.origin).href;
+    if(!text.startsWith(base) || !/^[\w-]+$/.test(text.slice(base.length))) return;
+    key=text.slice(base.length);
+  }
+  ev.preventDefault();
+  const {id}=ev.target.form.dataset;
+  if(roomOutbox.has(id)) return say('请等当前消息发送完成后再引用文件。');
+  const scope=referenceScope(id);
+  if(!scope || !canReferenceFile(draftFile(key),scope)) return say('该文件不可用或不属于当前项目。',true);
+  const current=refs.get(id)||[];
+  if(current.includes(key)) return say('已引用该文件');
+  if(current.length+attachments.get(id).length>=32) return say(referenceLimitMessage,true);
+  saveRefs(id,[...current,key]);
+  draw();
+}
 function referenceDialog(id) {
   const worker=referenceScope(id);
   if(!worker || worker.dismissedAt) throw new Error('该工位已不可用。');
   const pageSize=30;
   const normalize=value=>value.replaceAll('\\','/').toLowerCase();
-  const all=sortRecent(list('artifacts').filter(a=>canReferenceFile(a,worker)))
+  const live=(refs.get(id)||[]).filter(key=>key.startsWith('workspace:')).map(draftFile);
+  const all=[...live,...sortRecent(list('artifacts').filter(a=>canReferenceFile(a,worker)))]
     .map(file=>({file,path:normalize(artifactPath(file))}));
-  const chosen=new Set((refs.get(id)||[]).filter(key=>canReferenceFile(byId('artifacts',key),worker)));
+  const chosen=new Set((refs.get(id)||[]).filter(key=>canReferenceFile(draftFile(key),worker)));
   const local=attachments.get(id).length;
   modal('引用项目文件',form('refs',`
     <input type="search" id="refs-search" placeholder="搜索文件名或路径" aria-label="搜索文件名或路径" autocomplete="off">
@@ -918,7 +1003,7 @@ function referenceDialog(id) {
       const path=artifactPath(file), folder=path.slice(0,path.lastIndexOf('/')+1);
       return `<label class="choice" title="${e(path)}">
         <input type="checkbox" name="artifact" value="${e(file.id)}" ${chosen.has(file.id)?'checked':''}>
-        <span><strong>${e(fileName(file))}</strong> <small>${e(timeOf(file.createdAt))}</small>
+        ${referenceThumb(file)}<span><strong>${e(fileName(file))}</strong> <small>${file.live?'工作区 · 发送时读取':e(timeOf(file.createdAt))}</small>
           ${folder?'<small class="refs-folder">'+e(folder)+'</small>':''}</span>
       </label>`;
     }).join('') || `<p class="muted">${!all.length?'项目暂无可引用的交付文件。':only.checked && !chosen.size?'尚未选择文件。':'没有匹配的文件。'}</p>`;
@@ -961,55 +1046,28 @@ function fileBase64(file) {
 async function submitForm(el) {
   const fd=new FormData(el);
   const text=key=>String(fd.get(key)||'').trim();
-  const items=[...el.querySelectorAll('.item-editor')].map(row=>({workerId:row.querySelector('[name="item-worker"]').value,brief:row.querySelector('[name="item-brief"]').value.trim(),kind:row.querySelector('[name="item-kind"]').value})).filter(i=>i.workerId && i.brief);
   const id=el.dataset.id, type=el.dataset.form;
   if(type.startsWith('tree-')) return taskTree.submit(el,fd);
   if(type.startsWith('update-')) return updatesUI.submit(el,fd);
   if(type.startsWith('sync-')) return syncUI.submit(el,fd);
   if(type.startsWith('it-')) return imageTags.submit(type,el,fd);
-  if(['manual','dispatch','finalize'].includes(type) && !items.length) throw new Error('请添加至少一项员工分工。');
-  if(items.some(i=>i.kind==='art' && byId('workers',i.workerId)?.engine!=='codex')) throw new Error('CLI 出图任务请选择 Codex 员工。');
-  if(items.some(i=>i.kind==='shared' && !canEditProject(byId('workers',i.workerId)))) throw new Error('共享工程请选择 Codex 或 Gemini 员工，或允许操作工程的其他 CLI 员工。');
   if(type==='chat'||type.startsWith('cv-')) return conversations.submit(el);
+  if(type==='room-rename') return roomThread.rename(el,text('title'));
+  if(type==='room-open' || type==='room-say') return sendRoomMessage(el,text('text'));
   if(await peopleUI.submit(el)) return;
-  if(type==='room-open' || type==='room-say') {
-    const draft=text('text'), files=attachments.get(id), draftKey=el.querySelector('textarea').dataset.draft;
-    const linked=refs.get(id)||[];
-    if(!draft && !files.length && !linked.length) throw new Error('请先写下你的发言或添加附件。');
-    const opening=type==='room-open';
-    const status=el.querySelector('[role=status]');
-    let result;
-    try {
-      if(!data.capabilities?.taskMembers) throw new Error('请先重启工作站');
-      const memberIds=opening?draftMembers():null;
-      if(opening && !memberIds.length) throw new Error('请先添加执行员工');
-      const revision=Number(el.dataset.revision);
-      const artifactIds=[...linked,...await attachments.upload(el,files)];
-      status.textContent='正在发送…';
-      result=await post(opening?'meeting.open':'meeting.say',{
-        ...(opening?{projectId:id,memberIds}:{meetingId:id,revision}),text:draft || '请查看附件。',artifactIds
-      });
-    } catch(error) {
-      status.textContent='未发送，草稿已保留';
-      throw error;
-    }
-    attachments.remove(id,files);
-    if(refs.get(id)===linked) refs.delete(id);
-    const unsent=sessionStorage.getItem(draftKey) || '';
-    if(unsent.trim()===draft) sessionStorage.removeItem(draftKey);
-    if(opening && tab==='meetings' && id===projectId && meetingId===newRoom) {
-      sessionStorage.removeItem(memberKey());meetingId=result.id;sessionStorage.setItem('alaya.meeting.'+projectId,meetingId);
-      attachments.move(id,meetingId);
-      if(unsent.trim() && unsent.trim()!==draft) {
-        sessionStorage.setItem(roomDraftKey(meetingId),unsent);
-        sessionStorage.removeItem(draftKey);
-      }
-    }
-    draw();
-    if(!opening && tab==='meetings' && meetingId===id) roomThread.latest();
-    return;
-  }
   switch(type) {
+    case 'member-add': {
+      const m=selected('meetings',id);
+      if(id!==meetingId || (id!==newRoom && m?.revision!==Number(el.dataset.revision))) throw new Error('任务已更新，请重新选择成员。');
+      const ids=executionMembers(m),chosen=fd.getAll('employee');
+      if(!chosen.length) throw new Error('请至少选择一名员工。');
+      const available=new Set(availableMembers(ids).map(w=>w.id));
+      if(chosen.some(k=>!available.has(k))) throw new Error('可添加的员工已变更，请重新选择。');
+      const memberIds=[...ids,...chosen];
+      if(m) await post('task.members',{meetingId:id,revision:m.revision,memberIds});
+      else sessionStorage.setItem(memberKey(),JSON.stringify(memberIds));
+      break;
+    }
     case 'room-transfer':
       await post('meeting.transfer',{meetingId:el.dataset.meeting,revision:Number(el.dataset.revision),runId:id,workerId:text('workerId')},'已提交转交请求');
       break;
@@ -1017,10 +1075,6 @@ async function submitForm(el) {
       await post('comic.revise',{taskId:id,imageId:el.dataset.image,feedback:text('feedback')},'修改意见已交给美术');
       break;
     case 'worker-configure':await post('worker.configure',{workerId:id,...workerSettings(el)},'员工模型设置已保存');break;
-    case 'pm': taskId=(await post('task.draft',{projectId,brief:text('brief')},'已交给项目经理拆单')).id;sessionStorage.setItem('alaya.task.'+projectId,taskId); break;
-    case 'manual': taskId=(await post('task.create',{projectId,title:text('title'),brief:text('brief'),items},'工单草案已保存')).id;sessionStorage.setItem('alaya.task.'+projectId,taskId);break;
-    case 'dispatch': await post('task.dispatch',{taskId:id,items},'分工已派发');break;
-    case 'finalize':await post('meeting.finalize',{meetingId:id,brief:text('brief'),items},'会议结论已派发');break;
     case 'propose':await post('art.propose',{workerId:id,prompt:text('prompt')},'美术申请已加入会话，等待批准');break;
     case 'import': {
       const file=fd.get('file');
@@ -1031,11 +1085,11 @@ async function submitForm(el) {
     case 'restore':await post('artifact.restore',{artifactId:id},'文件已恢复');break;
     case 'refs': {
       const chosen=[...el.referenceIds], worker=referenceScope(id);
-      if(!worker || worker.dismissedAt || chosen.some(key=>!canReferenceFile(byId('artifacts',key),worker))) {
+      if(!worker || worker.dismissedAt || chosen.some(key=>!canReferenceFile(draftFile(key),worker))) {
         throw new Error('工位或文件已变更，请重新选择引用文件。');
       }
       if(chosen.length+attachments.get(id).length>32) throw new Error(referenceLimitMessage);
-      refs.set(id,chosen);
+      saveRefs(id,chosen);
       break;
     }
     default: return;
@@ -1068,7 +1122,7 @@ function comicDetail(task) {
   if(needsChanges) actions=button('comic-revise','继续修改画稿',task.id,'primary',imageAttribute);
   const shownTitle=comic.phase==='drawing'?'上一版画稿':canAccept?'待验收画稿':comic.phase==='accepted'?'已验收漫画':'当前画稿';
   const imageView=image ? `<figure class="comic-page">
-    <figcaption><strong>${shownTitle}</strong><span class="actions"><a href="${e(fileUrl(image.id))}" target="_blank" rel="noopener">打开原图</a><a href="${e(fileUrl(image.id))}?download=1" download>下载</a></span></figcaption>
+    <figcaption><strong>${shownTitle}</strong><span class="actions">${fileReference(image)}<a href="${e(fileUrl(image.id))}" target="_blank" rel="noopener">打开原图</a><a href="${e(fileUrl(image.id))}?download=1" download>下载</a></span></figcaption>
     <img src="${e(fileUrl(image.id))}" alt="${e(task.title)} · ${shownTitle}">
   </figure>` : '';
   const owners=`策划 · ${workerName(comic.plannerId)}　美术 · ${workerName(comic.artistId)}`;
@@ -1089,19 +1143,10 @@ function comicDetail(task) {
     ${actions?`<div class="actions comic-decisions">${actions}</div>`:''}
     ${storyboard}<details data-key="comic-runs-${e(task.id)}"><summary>制作记录</summary>${records}</details></div>`;
 }
-function tasksView() {
-  const all=sortRecent(projectRows('tasks').filter(x=>!taskTarget(x))), t=selected('tasks',taskId);
-  const nav=all.map(x=>`<button class="row-select ${x.id===taskId?'current':''}" data-action="task-open" data-id="${e(x.id)}"><strong>${e(x.title || '项目工单')}</strong><small>${x.workflow==='comic'?'漫画 · '+e(comicStatus(x)):e(statusText[x.status] || x.status)+' · '+(x.items||[]).length+' 项分工'}</small></button>`).join('');
-  const taskList=panel('项目工单',`<div class="rows">${nav || empty('暂无工单')}</div>`,`<span class="tally">${all.length}</span>`);
-  if(t?.workflow==='direct') {
-    return '<div class="split">'+taskList+panel('工位任务','<div class="panel-body"><h2>'+e(t.title)+'</h2><p class="copy">'+e(t.summary||t.brief)+'</p><div class="actions">'+button('worker-open','进入工位',t.ownerId)+button('cv-detail','任务详情',t.id)+(t.meetingId?button('meeting-open','关联会议',t.meetingId):'')+'</div></div>')+'</div>';
-  }
-  if(t?.workflow==='meeting') {
-    const room=projectRows('meetings').find(m=>m.id===t.roomId || m.taskId===t.id);
-    const link=room?`<a class="link-button" href="/?meeting=${encodeURIComponent(room.id)}">回到协作会议</a>`:'';
-    return `<div class="split">${taskList}${panel('会议工单',`<div class="panel-body"><h2>${e(t.title)}</h2><p class="copy">${e(t.brief)}</p><div class="actions">${link}</div></div>`)}</div>`;
-  }
-  if(t?.workflow==='comic') return `<div class="split">${taskList}${panel('漫画工单',comicDetail(t))}</div>`;
+// Preserve existing deliveries without bringing back the ticket editor.
+function taskHistoryView() {
+  const t=selected('tasks',taskId);
+  if(t.workflow==='comic') return panel('漫画工单',comicDetail(t));
   const items=(t?.items||[]).map(i=>{
     const run=runFor(i.runId);
     const worker=byId('workers',i.workerId);
@@ -1109,8 +1154,11 @@ function tasksView() {
     const location=shared?' <span class="badge active" title="Shared/Workspace">共享工程</span>':'';
     return `<div class="entry"><div class="line"><span><strong>${e(employeeLabel(worker))}</strong>${location}</span>${badge(run?.status || i.status || 'draft')}</div><p class="copy">${e(i.brief)}</p>${run?runDetails(run):''}${run?list('approvals').filter(a=>a.runId===run.id && a.status==='pending').map(approvalCard).join(''):''}<div class="actions">${button('worker-open','进入工位',i.workerId,'small quiet')}</div></div>`;
   }).join('');
-  const content=t?`<div class="panel-body"><div class="line"><h2>${e(t.title)}</h2>${badge(t.status)}</div><p class="copy">${e(t.brief)}</p>${section('分工与执行',items || '<small>尚未生成分工</small>')}${section('关联交付',forTask('artifacts',t.id).map(a=>button('file',artifactPath(a),a.id)).join(' ') || '<small>暂无产物</small>')}<div class="actions">${(t.status==='draft' || (t.status==='failed' && !t.items?.some(i=>i.runId)))?button('task-dispatch','编辑分工并派发',t.id,'primary'):''}${t.status==='review'?button('task-complete','确认验收',t.id,'primary'):''}${forTask('runs',t.id).filter(r=>!t.items?.some(i=>i.runId===r.id)).map(runDetails).join('')}</div></div>`:largeEmpty('从一句需求开始','让项目经理起草分工，或直接为员工创建工单。',button('task-manual','手动建单'));
-  return `<div class="split">${taskList}${panel('工单详情',content)}</div>`;
+  const accept=t.status==='review' && !syncUI.readOnly()?button('task-complete','确认验收',t.id,'primary'):'';
+  const files=forTask('artifacts',t.id).map(a=>button('file',artifactPath(a),a.id)).join('');
+  return panel(t.title||'历史记录','<div class="panel-body"><p class="copy">'+e(t.brief)+'</p>'+
+    section('分工与执行',items || '<small>暂无执行记录</small>')+section('关联交付',files || '<small>暂无产物</small>')+
+    forTask('runs',t.id).filter(r=>!t.items?.some(i=>i.runId===r.id)).map(runDetails).join('')+accept+'</div>',badge(t.status));
 }
 function legacyMeeting(m) {
   const runs=projectRows('runs').filter(r=>r.meetingId===m.id || m.runIds?.includes(r.id));
@@ -1118,7 +1166,100 @@ function legacyMeeting(m) {
     const msgs=list('messages').filter(msg=>msg.runId===r.id && msg.role==='assistant');
     return `<div class="entry"><div class="line"><h3>${e(workerName(r.workerId))}</h3>${badge(r.status)}</div>${msgs.map(msg=>`<p class="copy">${e(msg.content)}</p>`).join('')}${liveBubble(r)}${runDetails(r)}</div>`;
   }).join('');
-  return panel('单轮联审记录',`<div class="panel-body"><div class="line"><h2>${e(m.title)}</h2>${badge(m.status)}</div><p class="metadata">参与员工 · ${e((m.workerIds||[]).map(workerName).join('、'))}</p>${section('本轮联审',notes || '<small>等待本轮执行结果</small>')}${m.taskId?button('task-open','查看派发工单',m.taskId):m.status==='ready'?button('meeting-finalize','定稿并派发',m.id,'primary'):''}</div>`);
+  return panel('单轮联审记录',`<div class="panel-body"><div class="line"><h2>${e(m.title)}</h2>${badge(m.status)}</div><p class="metadata">参与员工 · ${e((m.workerIds||[]).map(workerName).join('、'))}</p>${section('本轮联审',notes || '<small>等待本轮执行结果</small>')}${m.taskId?button('task-open','查看历史记录',m.taskId):''}</div>`);
+}
+// A local bubble belongs to one composer. Keep it out of the stored transcript,
+// the execution context and the paginated entry count.
+function outgoingBubble(msg) {
+  const names=[...msg.linked.map(id=>draftFile(id)?.name||'引用文件'),...msg.files.map(item=>item.file.name)];
+  return `<article class="room-entry from-user rt-outgoing"><header><strong>你</strong><time>${e(timeOf(msg.createdAt))}</time></header>
+    <div class="rt-bubble"><p class="copy rt-text">${e(msg.text)}</p>
+      ${names.length?'<small class="rt-file-names">'+names.map(e).join(' · ')+'</small>':''}
+      <small role="status" class="rt-sending" aria-busy="${!msg.sent}">${e(msg.status)}</small>
+    </div></article>`;
+}
+function pendingRoomMessage(m) {
+  const msg=roomOutbox.get(m.id);
+  if(!msg) return;
+  // Polling can receive the persisted entry before the POST response.
+  if(msg.artifactIds && m.entries.slice(msg.offset).some(entry=>entry.role==='user' && entry.text===msg.text &&
+    entry.artifactIds && msg.artifactIds.every(key=>entry.artifactIds.includes(key) ||
+      (key.startsWith('workspace:') && entry.artifactIds.some(id=>{
+        const file=byId('artifacts',id);
+        return file?.shared && 'workspace:'+file.name===key;
+      }))))) return;
+  return msg;
+}
+async function sendRoomMessage(el,draft) {
+  const {id,form}=el.dataset,opening=form==='room-open';
+  const files=attachments.get(id),linked=refs.get(id)||[];
+  if(!draft && !files.length && !linked.length) throw new Error('请先写下你的发言或添加附件。');
+  if(!data.capabilities?.taskMembers) throw new Error('请先重启工作站');
+  const memberIds=opening?draftMembers():null;
+  if(opening && !memberIds.length) throw new Error('请先添加执行员工');
+  const revision=Number(el.dataset.revision),draftKey=el.querySelector('textarea').dataset.draft;
+  const msg={text:draft||'请查看附件。',createdAt:new Date().toISOString(),files,linked,
+    offset:opening?0:byId('meetings',id).entries.length,status:'发送中…'};
+  roomOutbox.set(id,msg);
+  sessionStorage.removeItem(draftKey);
+  draw();
+  if(!opening) roomThread.latest();
+  $('#room-text')?.focus({preventScroll:true});
+  const progress=label=>{
+    msg.status=label;
+    if(tab==='meetings' && (opening?projectId===id && meetingId===newRoom:meetingId===id)) {
+      const status=$('.rt-sending');
+      if(status) {
+        status.textContent=label;
+        status.setAttribute('aria-busy',String(!msg.sent));
+      }
+    }
+  };
+  let result;
+  try {
+    msg.artifactIds=[...linked,...await attachments.upload(el,files,undefined,progress)];
+    progress('发送中…');
+    result=await requestAction(opening?'meeting.open':'meeting.say',{
+      ...(opening?{projectId:id,memberIds}:{meetingId:id,revision}),text:msg.text,artifactIds:msg.artifactIds,requestId:crypto.randomUUID()
+    });
+    if(!result.id) throw new Error('未收到发送回执，请核对任务记录。');
+  } catch(error) {
+    roomOutbox.delete(id);
+    const next=sessionStorage.getItem(draftKey);
+    if(draft) sessionStorage.setItem(draftKey,next?draft+'\n\n'+next:draft);
+    draw();
+    const current=$('form.room-composer');
+    const reason=(next && draft?'发送失败，两段文字已保留在输入框，请核对后再发送。':'发送失败，已保留草稿。')+error.message;
+    if(current?.dataset.id===id) current.querySelector('.form-error').textContent=reason;
+    else say(reason,true);
+    return;
+  }
+  msg.sent=true;
+  progress('已发送');
+  await refresh(true);
+  roomOutbox.delete(id);
+  attachments.remove(id,files);
+  if(refs.get(id)===linked) saveRefs(id,[]);
+  // Keep the acknowledged message visible even if the subsequent state read
+  // failed. Never replace newer data that arrived through polling.
+  const current=byId('meetings',result.id);
+  if(!current || (current.revision<=result.revision && current.entries.length<result.entries.length)) {
+    data.meetings=current?data.meetings.map(m=>m.id===result.id?result:m):[...data.meetings,result];
+    collectionsTag=stateTag='';
+  }
+  if(opening && tab==='meetings' && id===projectId && meetingId===newRoom) {
+    sessionStorage.removeItem(memberKey());
+    meetingId=result.id;
+    sessionStorage.setItem('alaya.meeting.'+projectId,meetingId);
+    attachments.move(id,meetingId);
+    const next=sessionStorage.getItem(draftKey);
+    if(next) {
+      sessionStorage.setItem(roomDraftKey(meetingId),next);
+      sessionStorage.removeItem(draftKey);
+    }
+  }
+  draw();
+  if(tab==='meetings' && meetingId===result.id) roomThread.latest();
 }
 function roomDraftKey(id) { return 'alaya.roomDraft.'+projectId+'.'+id; }
 function returnedToOwner(m) {
@@ -1138,17 +1279,18 @@ function roomComposer(m,omitDraft=false) {
   }
   const formName=m?'room-say':'room-open', id=m?.id || projectId;
   const draftKey=roomDraftKey(m?.id || newRoom);
-  const label=!ids?'由 PM 协调 · 旧任务':ids.length>1?'由 '+workerName(p.pmId)+' 分配 · '+ids.length+' 名成员':ids.length?'直接发给'+workerName(ids[0])+' · 无需 PM 分配':'请先添加执行员工，可先写草稿';
+  const label=ids?.length===0?'请先添加成员，可先写草稿':m?'发送消息':'任务要求';
   const hint=m ? '补充要求、调整分工，或告诉大家交付需要怎样修改…' : '例如：请策划设计新手关卡，游戏程序实现原型，测试员工核对通关流程，最后给我验收。';
-  const disabled=busyActions.has('form:'+formName+':'+id) || ids?.length===0;
-  return `<form class="room-composer ${m?'':'first-post'}" data-form="${formName}" data-id="${e(id)}" data-revision="${m?.revision||0}">
+  const sending=roomOutbox.has(id);
+  const disabled=sending || ids?.length===0;
+  return `<form class="room-composer ${m?'':'first-post'}" data-form="${formName}" data-id="${e(id)}">
     ${m?.coordinationError?button('room-resume-coordination','只重试协调',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}
     <label for="room-text">${e(label)}</label>
     ${sharedWorkspaceEnabled(p)?'<small>新分工在 <code>Shared/Workspace</code> 中依次执行，纯文字员工的交付由工作站代存。</small>':''}
-    ${attachments.tray(id)}
-    <div class="actions task-refs">${(refs.get(id)||[]).map(k=>button('file',byId('artifacts',k)?.name||'引用文件',k,'small quiet')).join('')}</div>
+    ${sending?'':attachments.tray(id)}
+    <div class="actions task-refs">${(sending?[]:refs.get(id)||[]).map(referenceChip).join('')}</div>
     <textarea id="room-text" name="text" rows="${m?3:5}" maxlength="16000" placeholder="${e(hint)}" data-draft="${e(draftKey)}" ${attachments.get(id).length||refs.get(id)?.length?'':'required'}>${omitDraft?'':e(sessionStorage.getItem(draftKey)||'')}</textarea>
-    <div class="line"><div class="actions">${attachments.picker(id)}${button('reference','引用文件',id,'small quiet')}<small role="status">可拖入文件 · Ctrl + Enter 发送</small></div>
+    <div class="line"><div class="actions">${attachments.picker(id,sending?'disabled':'')}${button('reference','引用文件',id,'small quiet',sending?'disabled':'')}<small role="status">可拖入文件 · Ctrl + Enter 发送</small></div>
       <button class="primary" type="submit" ${disabled?'disabled':''}>${m?'发送':'开始任务'}</button></div><p class="form-error" role="alert"></p>
   </form>`;
 }
@@ -1206,7 +1348,8 @@ function taskEntries() {
   const all=projectRows('meetings').map(m=>{
     const count=executionMembers(m)?.length;
     const origin=m.parentId?'原协作 · ':!m.memberIds?'原会议 · ':count===1?'单人 · ':count+' 人 · ';
-    return {...m,origin,createdAt:m.entries?.at(-1)?.createdAt||m.createdAt,
+    const signal=m.mode==='collaboration'?roomMonitor(m):null;
+    return {...m,origin,signal,createdAt:m.entries?.at(-1)?.createdAt||m.createdAt,
       status:count===0&&m.status!=='completed'?'paused':m.status};
   });
   for(const t of projectRows('tasks')) if(t.workflow==='direct' && !t.meetingId && !t.convertedRoomId)
@@ -1239,29 +1382,48 @@ function draftMembers() {
   const ids=JSON.parse(sessionStorage.getItem(memberKey())||'[]');
   return ids.filter(id=>id!==byId('projects',projectId)?.pmId && workers().some(w=>w.id===id));
 }
-function memberPanel(m) {
+function memberInfo(w) {
+  const role=(w.templateName!=='自定义岗位'&&w.templateName)||w.role?.slice(0,18)||workerDriver(w);
+  return '<strong>'+e(w.name)+'</strong><small>'+e(role)+(driverReady(w)?'':' · 未接入')+'</small>';
+}
+function memberActivity(id,runs) {
+  const active=runs.filter(r=>r.workerId===id && activeRun(r) && !r.superseded);
+  const run=active.find(r=>r.status!=='queued') || active[0];
+  if(!run) return '';
+  const running=run.status==='running';
+  const label=!running?statusText[run.status]:run.adjustment?'判断调整中':run.roomRole==='coordinator'?'协调中':
+    run.kind==='room-review'?'审阅中':run.kind==='art'?'绘图中':'工作中';
+  return '<span class="member-activity '+(running?'working':'pending')+'" role="status">'+e(label)+'</span>';
+}
+function availableMembers(ids) {
+  const pmId=byId('projects',projectId).pmId;
+  return workers().filter(w=>w.id!==pmId && !ids.includes(w.id));
+}
+function memberPanel(m,runs=[]) {
   const ids=executionMembers(m);
   const pm=byId('workers',byId('projects',projectId).pmId);
-  const locked=syncUI.readOnly()||!data.capabilities?.taskTree, done=m?.status==='completed';
+  const locked=syncUI.readOnly()||!data.capabilities?.taskTree||(!m && roomOutbox.has(projectId)), done=m?.status==='completed';
   const revision='data-revision="'+(m?.revision||0)+'" data-room="'+e(m?.id||newRoom)+'"';
-  const listRow=(w,added)=>'<div class="line room-member"><div><strong>'+e(w.name)+(w.id===byId('projects',projectId).pmId?' · PM':'')+'</strong><small>'+e((w.templateName!=='自定义岗位'&&w.templateName)||w.role?.slice(0,18)||workerDriver(w))+(driverReady(w)?'':' · 未接入')+'</small></div>'+
-    (locked||done?'':button(added?'member-remove':'member-add',added?'移除':'＋ 添加',w.id,'small quiet',revision+' aria-label="'+(added?'移除':'添加')+e(w.name)+'"'))+'</div>';
-  const roster=(ids||m?.workerIds||[]).map(k=>byId('workers',k)).filter(Boolean);
-  const available=workers().filter(w=>w.id!==pm?.id && !ids?.includes(w.id));
-  let html=roster.filter(w=>w.id!==pm?.id).map(w=>listRow(w,true)).join('');
+  const editable=ids && !locked && !done && !m?.parentId;
+  const roster=(ids||m?.workerIds||[]).map(k=>byId('workers',k)).filter(w=>w && w.id!==pm?.id);
+  let html=roster.map(w=>'<div class="line room-member"><div>'+memberInfo(w)+memberActivity(w.id,runs)+'</div>'+
+    (editable?button('member-remove','移除',w.id,'small quiet',revision+' aria-label="移除'+e(w.name)+'"'):'')+'</div>').join('');
   if(!locked && m?.parentId && selected('tasks',m.parentId)?.meetingId===m.id) {
     html='<p class="copy">旧协作任务。接续后会合并原工位对话与交付，并解除原协助派单限制。</p>'+button('member-import','合并并接续','desk-'+m.parentId);
   } else if(done || m?.parentId) {
     if(!locked&&!m.parentId) html+=button('member-reopen','继续任务',m.id,'small',revision);
   } else if(!ids) {
-    html='<small>旧会议使用项目团队分配。可固定本任务的参与名单。</small>'+(locked?'':button('member-init','设置任务成员',m.id,'small',revision));
-  } else if(!locked) {
-    html+='<p class="member-tip">'+(ids.length>1?'PM 只向名单内成员派单。':ids.length?'单人直接执行。':'请添加执行员工。')+'新成员可查看本任务记录和文件。</p>'+
-      available.map(w=>listRow(w,false)).join('');
+    html=locked?'':button('member-init','设置任务成员',m.id,'small',revision);
   }
-  const managing=!done && (ids?ids.length>1:true);
-  const fixed='<div class="member-pm"><strong>'+e(pm?.name||'待配置')+' · PM</strong><small>常驻 · '+(done?'已结束':managing?'负责分配':'未启用调度')+'</small></div>';
-  return panel('任务成员',fixed+'<div class="member-panel">'+html+'</div>',ids?'<span class="tally">'+ids.length+' 名执行员工</span>':'');
+  const add=editable?'<div class="member-footer">'+button('member-picker','添加成员','','small member-open',revision+' aria-haspopup="dialog"'+(availableMembers(ids).length?'':' disabled title="没有可添加的员工"'))+'</div>':'';
+  const fixed='<div class="member-pm"><strong>'+e(pm?.name||'待配置')+' · PM</strong>'+memberActivity(pm?.id,runs)+'</div>';
+  return panel('任务成员',fixed+(html?'<div class="member-panel">'+html+'</div>':'')+add,ids?'<span class="tally">'+ids.length+' 名执行员工</span>':'');
+}
+function memberPicker(m,revision) {
+  const choices=availableMembers(executionMembers(m)).map(w=>
+    '<label><input type="checkbox" name="employee" value="'+e(w.id)+'"><span>'+memberInfo(w)+'</span></label>').join('');
+  modal('添加成员',form('member-add','<div class="member-choices">'+choices+'</div><small>可多选。新成员可查看本任务记录和文件。</small>',
+    '确认添加','data-id="'+e(m?.id||newRoom)+'" data-revision="'+revision+'"'));
 }
 async function memberAction(action,id,el) {
   if(action==='member-start'){
@@ -1276,6 +1438,7 @@ async function memberAction(action,id,el) {
   }
   const meetingId=el.dataset.room,revision=Number(el.dataset.revision);
   const m=selected('meetings',meetingId);
+  if(action==='member-picker') return memberPicker(m,revision);
   if(action==='member-reopen')return post('task.reopen',{meetingId,revision});
   const ids=m?(m.memberIds||m.workerIds).filter(k=>k!==byId('projects',projectId).pmId && workers().some(w=>w.id===k)):draftMembers();
   if(action==='member-remove' && m?.activeRunIds.some(k=>runFor(k)?.workerId===id && runFor(k)?.roomRole==='worker' && activeRun(runFor(k)))) {
@@ -1283,7 +1446,7 @@ async function memberAction(action,id,el) {
     return modal('移除'+workerName(id),'<p class="copy">成员将退出后续分配。当前分工如何处理？</p><div class="actions">'+
       button('member-wait','让当前分工完成',id,'primary',attr)+button('member-stop','停止分工并移除',id,'destructive',attr)+button('modal-close','取消')+'</div>');
   }
-  const memberIds=action==='member-add'?[...ids,id]:ids.filter(k=>k!==id);
+  const memberIds=ids.filter(k=>k!==id);
   if(meetingId===newRoom){sessionStorage.setItem(memberKey(),JSON.stringify(memberIds));draw();return}
   await post('task.members',{meetingId,revision,memberIds,stopId:action==='member-stop'?id:undefined});
   if($('#dialog').open) $('#dialog').close();
@@ -1299,7 +1462,7 @@ function roomProgress(m) {
   const current=new Set(m.activeRunIds);
   const jobs=runs.filter((r,i)=>i<6 || current.has(r.id) || activeRun(r)).map(r=>roomStep(m,r)).join('');
   const all=runs.length?button('rt-steps','执行清单 · '+runs.length,m.id,'small','aria-haspopup="dialog"'):'';
-  return memberPanel(m)+panel('执行进度','<div class="room-side-body">'+upgrade+(jobs || '<small>暂无新的执行记录</small>')+'</div>',all);
+  return memberPanel(m,runs)+panel('执行进度','<div class="room-side-body">'+upgrade+(jobs || '<small>暂无新的执行记录</small>')+'</div>',all);
 }
 function roomStep(m,r,history=false) {
     const label=r.adjustment?'主持人判断（只读）':r.roomRole==='coordinator'?'协调分工':workerName(r.workerId);
@@ -1307,7 +1470,7 @@ function roomStep(m,r,history=false) {
     const transfer=!history && canTransfer(m,r)?button('room-transfer','转交',r.id,'small',`aria-haspopup="dialog" title="转交${e(label)}的这项分工"`):'';
     const retry=failedRun(r) && m.status==='failed' && m.activeRunIds?.includes(r.id) && r.roomRevision===m.revision;
     const issue=runFeedback(r) || (retry?`<p class="copy">${e(r.error || '')}</p>`:'');
-    const waiting=r.status==='waiting' && list('approvals').some(a=>a.runId===r.id && a.kind==='unity-build' && a.status==='pending');
+    const waiting=!history && ['waiting','waiting_approval'].includes(r.status);
     return `<div class="room-step" data-run="${e(r.id)}"><div class="line"><strong>${e(label)}${r.shared?' · 共享工程':''}</strong><div class="actions">${status}${transfer}</div></div>
       ${r.displayPrompt?`<p class="room-step-title">${e(r.displayPrompt)}</p>`:''}
       ${waiting?list('approvals').filter(a=>a.runId===r.id && a.status==='pending').map(approvalCard).join(''):''}
@@ -1318,7 +1481,10 @@ function meetingsView() {
   const meetings=meetingList(), m=selected('meetings',meetingId);
   if(m) return `<div class="split">${meetings}${legacyMeeting(m)}</div>`;
   const old=oldItem(meetingId);if(old) return historyView(old,meetings);
-  const center=panel('新建任务',`<div class="room-start"><p>选择参与的员工，写下第一条要求。单人直接执行，多人由 PM 在任务成员中分配。</p>${roomComposer(null)}</div>`);
+  const outgoing=roomOutbox.get(projectId);
+  const center=outgoing?`<section class="paper room-session"><header class="stack-head"><h2>新建任务</h2></header>
+    <div class="room-transcript messages scroll" aria-label="任务记录"><div class="rt-entries">${outgoingBubble(outgoing)}</div></div>
+    ${roomComposer(null)}</section>`:panel('新建任务',`<div class="room-start"><p>添加成员，写下第一条要求。</p>${roomComposer(null)}</div>`);
   return `<div class="room-layout"><aside class="room-nav">${meetings}</aside>${center}<aside class="room-sidebar">${memberPanel(null)}</aside></div>`;
 }
 function workflowLink(a) {
@@ -1331,7 +1497,7 @@ function workflowLink(a) {
 function fileCard(a) {
   const cover=a.kind==='image'?`<img class="file-cover" src="${e(fileUrl(a.id))}" alt="" loading="lazy">`:`<div class="file-type">${e((a.name.split('.').pop() || a.kind).slice(0,12).toUpperCase())}</div>`;
   const action=workflowLink(a) || (a.deleted?'<span class="badge">删除前快照</span>':a.adopted?'<span class="badge active">已采纳</span>':button('file-adopt','采纳与交接',a.id,'small quiet'));
-  return `<article class="file-card">${cover}<h3 class="filename">${e(fileName(a))}</h3><small>${a.shared?'共享工程 · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}</small><div class="actions">${button('file','预览',a.id)}${action}</div></article>`;
+  return `<article class="file-card">${cover}<h3 class="filename">${e(fileName(a))}</h3><small>${a.shared?'共享工程 · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}</small><div class="actions">${button('file','预览',a.id)}${fileReference(a)}${action}</div></article>`;
 }
 async function downloadWorkspace(id,el) {
   // Check only on request. Let the browser stream the ZIP without buffering the game in JavaScript.
@@ -1363,29 +1529,6 @@ function openFile(a) {
   else if(['html','text'].includes(a.kind)) preview=`<iframe title="${e(a.name)}" class="preview" sandbox src="${url}"></iframe>`;
   else preview='<p class="empty">此文件可下载至本机查看。</p>';
   const action=workflowLink(a) || (a.deleted?'':button('file-adopt',a.adopted?'转交员工':'采纳与交接',a.id));
-  modal(fileName(a),`${preview}<p class="metadata">${a.shared?e(artifactPath(a))+' · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}${a.adopted?' · 已采纳':''}</p><div class="section actions"><a class="link-button small" href="${url}?download=1" download>下载文件</a>${action}${button('file-restore','恢复这个版本',a.id)}</div>`);
+  modal(fileName(a),`${preview}<p class="metadata">${a.shared?e(artifactPath(a))+' · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}${a.adopted?' · 已采纳':''}</p><div class="section actions">${fileReference(a)}<a class="link-button small" href="${url}?download=1" download>下载文件</a>${action}${button('file-restore','恢复这个版本',a.id)}</div>`);
 }
-function itemEditor(item={}) {
-  const previous=byId('workers',item.workerId);
-  const replacement=previous?.dismissedAt?`<option value="" disabled selected>请选择接替${e(previous.name)}的员工</option>`:'';
-  const options=replacement+getWorkerOptions(item.workerId);
-  return `<div class="item-editor">
-    <div class="line">
-      <select aria-label="执行员工" name="item-worker" required>${options}</select>
-      <select name="item-kind" aria-label="任务类型">
-        <option value="work">常规任务</option>
-        <option value="shared" ${item.kind==='shared'?'selected':''}>共享工程 · Shared/Workspace</option>
-        <option value="art" ${item.kind==='art'?'selected':''}>CLI 出图</option>
-      </select>
-      ${button('item-remove','移除','','small quiet')}
-    </div>
-    <small class="shared-hint" ${item.kind==='shared'?'':'hidden'}>派发后，所选 CLI 员工可读写项目的 <code>Shared/Workspace</code> 目录。同一项目的共享工程任务依次执行。</small>
-    <textarea name="item-brief" required aria-label="员工任务" rows="2" placeholder="这位员工需要交付什么？">${e(item.brief||'')}</textarea>
-  </div>`;
-}
-function itemsEditor(initial=[]) {
-  const hint=sharedWorkspaceEnabled()?'<small>常规任务和 CLI 出图在 <code>Shared/Workspace</code> 中依次执行，纯文字员工的交付由工作站代存。</small>':'';
-  return `<fieldset><legend>员工分工</legend>${hint}<div id="item-list">${(initial.length?initial:[{}]).map(itemEditor).join('')}</div><div class="actions">${button('item-add','＋ 增加分工','','small quiet')}</div></fieldset>`;
-}
-
 document.addEventListener('DOMContentLoaded',()=>{nav();poll();});

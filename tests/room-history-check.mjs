@@ -119,7 +119,8 @@ try {
   assert.ok(await oldNode.evaluate(el=>el.isConnected),'追加消息不会重建旧气泡');
   assert.ok(await oldInput.evaluate(el=>el.isConnected),'后台更新不会重建输入框');
   assert.equal(await draft.inputValue(),'尚未发送的补充意见');
-  await page.locator('[data-action=rt-latest]').click();
+  assert.equal(await draft.evaluate(el=>el.form.dataset.revision),'2');
+  await page.locator('.rt-signal [data-action=rt-reply]').click();
   await message('后台新增发言').waitFor();
   assert.ok(await entries.count()<=60);
   assert.match(await entries.last().innerText(),/后台新增发言/);

@@ -141,6 +141,7 @@ async function toolCli(t, preflightError = null) {
     const notify=(method,params)=>send({method,params:{threadId,turnId,...params}})
     for await(const line of createInterface({input:process.stdin})) {
       const {id,method,params}=JSON.parse(line)
+      if(method==='turn/steer') send({id,result:{turnId}})
       appendFileSync('methods.txt',method+'\\n')
       if(method==='initialize'||method==='thread/unsubscribe') send({id,result:{}})
       if(method==='command/exec') send(error?{id,error}:{id,result:{exitCode:0,stdout:'',stderr:''}})
@@ -155,7 +156,7 @@ async function toolCli(t, preflightError = null) {
     }
   `)
   const events=[]
-  const run=(items,text='已完成')=>runAgent({engine:'codex',cwd,unattended:true,
+  const run=(items,text='已完成',meetingSession)=>runAgent({engine:'codex',cwd,unattended:true,meetingSession,
     prompt:JSON.stringify({items,text}),signal:AbortSignal.timeout(10000),onEvent:event=>events.push(event)})
   return {cwd,events,run}
 }
@@ -164,6 +165,27 @@ test('Windows 沙箱预检失败时，在建会话和提交模型请求前停止
   const {cwd,run}=await toolCli(t,{code:-32603,message:provisioningError})
   await assert.rejects(run([]),{code:'CODEX_RUNTIME_UNAVAILABLE'})
   assert.deepEqual((await readFile(path.join(cwd,'methods.txt'),'utf8')).trim().split('\n'),startup)
+})
+
+test('打包的嵌套工具只提醒一次范围，不将成功调用误判为失败',async t=>{
+  const {run,events}=await toolCli(t)
+  const items=Array.from({length:15},(_,i)=>({id:String(i),type:'mcpToolCall',status:'completed'}))
+  await run(items,'完成',{roomId:'m',topic:'worker',phase:'design',prefix:''})
+  assert.ok(!events.some(e=>e.includes('打包已调用')))
+  await run(items,'完成',{roomId:'m',topic:'worker',phase:'package',prefix:''})
+  assert.equal(events.filter(e=>e.includes('打包已调用')).length,1)
+  assert.ok(!events.some(e=>e.includes('失败')))
+})
+
+test('连续浏览器启动失败只对本任务发一次止损提示，保留交付且不输出诊断原文',async t=>{
+  const {cwd,events,run}=await toolCli(t)
+  const fail={type:'commandExecution',status:'failed',exitCode:1,aggregatedOutput:'Chrome 启动超时 private-log'}
+  const ok={type:'commandExecution',status:'completed',exitCode:0}
+  const result=await run([fail,ok,fail,fail,fail],'压缩包已交付',{roomId:'m',topic:'worker',prefix:''})
+  assert.equal(result.text,'压缩包已交付')
+  assert.equal((await readFile(path.join(cwd,'methods.txt'),'utf8')).split('turn/steer').length,2)
+  assert.doesNotMatch(events.join('\n'),/private-log/)
+  assert.ok(events.some(e=>e.includes('已通知员工')))
 })
 
 test('普通工具失败仅记录脱敏摘要，命令、补丁和模型回答中的诊断文字不触发环境故障',async t=>{

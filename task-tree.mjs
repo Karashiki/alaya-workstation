@@ -35,6 +35,10 @@ export function editTaskTree(project,data,store,invalid) {
     if(!value||value.length>60) throw invalid('请输入 1 至 60 个字符的分组名称');
     return value;
   }
+  function archived(node) {
+    const id=entries.get(node.key);
+    return node.archived || (id && store.get('tasks',id)?.archivedAt);
+  }
   function archive(node,value) {
     const id=entries.get(node.key);
     if(id && own(store.get('tasks',id))) {
@@ -53,7 +57,11 @@ export function editTaskTree(project,data,store,invalid) {
     needFolder(key).name=name();
   } else if(op==='remove') {
     const folder=needFolder(key);
-    if(nodes.some(n=>n.parent===key)) throw invalid('请先移出组内的任务和子分组（含已归档任务）',409);
+    const children=nodes.filter(n=>n.parent===key);
+    if(children.some(n=>n.name || !archived(n))) throw invalid('请先移出组内未归档的任务和子分组',409);
+    // Hidden archive entries retain the nearest surviving restore destination.
+    for(const child of children) child.parent=folder.parent;
+    folders.delete(key);
     nodes.splice(nodes.indexOf(folder),1);
   } else if(op==='archive'||op==='restore') {
     if(!entries.has(key)) throw invalid('请选择当前项目的任务');
@@ -72,7 +80,7 @@ export function editTaskTree(project,data,store,invalid) {
     if(parent!=='') needFolder(parent);
     const target=anchor?locate(anchor):null;
     if(target && (target===node||target.parent!==parent)) throw invalid('请重新选择放置位置',409);
-    if(!node.name && (node.archived||store.get('tasks',entries.get(key)||'')?.archivedAt)) archive(node,false);
+    if(!node.name && archived(node)) archive(node,false);
     node.parent=parent;
     nodes.splice(nodes.indexOf(node),1);
     nodes.splice(target?nodes.indexOf(target)+(after?1:0):nodes.length,0,node);

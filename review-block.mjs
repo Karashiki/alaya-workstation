@@ -7,6 +7,14 @@ const stalled = /(?:实机|真机|实玩|浏览器|环境)(?:验收|测试|复�
 const unavailable = /GPU(?:进程)?(?:不可用|致命错误|崩溃|启动失败)|(?:Chrome|Edge|浏览器)(?:进程)?(?:无法启动|启动失败|启动超时|不可用)|最小Canvas(?:对照)?页(?:也|同样)?(?:复现|失败)/i;
 const requestChanges = /(?:^|[，。！？；：]|(?:请|需|应|必须|建议|要求|先|待)[^，。！？；]{0,18})(?:修复|修正|修订|返修|修改|重做|改动|调整|重写|改为)/;
 
+// Older drivers only have blocked for both unavailable evidence and unavailable tools.
+export function reviewVerdict(verdict,note) {
+  if(verdict==='pass' || verdict==='missing') return verdict;
+  if(verdict==='blocked' && /(?:节选|截断|缺少.{0,12}(?:证据|原文|资料|文件)|(?:资料|记录|证据|附件|原文).{0,8}(?:不全|不足|缺失|未提供)|补充.{0,16}(?:证据|核对项|原文))/.test(note)
+    && !unavailable.test(note) && !/(?:请|必须|需要)(?:修复|修正|重做|重绘)/.test(note)) return 'missing';
+  return isEnvironmentBlock(verdict,note)?'blocked':'revise';
+}
+
 export function isEnvironmentBlock(verdict, note) {
   if (typeof note !== 'string' || !note.trim()) return false;
   const text = note.replace(/\s+/g,'');

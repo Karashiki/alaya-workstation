@@ -95,7 +95,7 @@ const library = (() => {
     const type=directory?'folder':'file';
     const open=`<button class="lib-name" data-action="lib-${type}" data-id="${e(path)}"><svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span>${e(name)}</span></button>`;
     const info=directory?'<td class="lib-date"></td><td></td><td aria-hidden="true">›</td>':
-      `<td class="lib-date">${e(stamp.format(new Date(entry.modifiedAt)))}</td><td>${size(entry.size)}</td><td><a href="${e(workspaceUrl(path))}&amp;download=1" download aria-label="下载 ${e(name)}">下载</a></td>`;
+      `<td class="lib-date">${e(stamp.format(new Date(entry.modifiedAt)))}</td><td>${size(entry.size)}</td><td>${fileReference({path})}<a href="${e(workspaceUrl(path))}&amp;download=1" download aria-label="下载 ${e(name)}">下载</a></td>`;
     return `<tr class="lib-${type}"><td>${open}</td>${info}</tr>`;
   }
   function folder() {
@@ -111,8 +111,7 @@ const library = (() => {
     const zip=data.capabilities?.sharedWorkspace===true?button('workspace-download','下载工程 ZIP',projectId,'small primary','title="打包 Shared/Workspace 中的当前工程"'):'';
     return panel('工作区',bar+content,`<div class="actions">${button('lib-history','历史快照')}${zip}</div>`);
   }
-  async function previewFile(path) {
-    const item=state.entries.find(f=>!f.directory && f.name===leaf(path));
+  async function previewFile(path,item=state.entries.find(f=>!f.directory && f.name===leaf(path))) {
     if(!item) return;
     const url=e(workspaceUrl(path));
     const text=['text','html'].includes(item.kind);
@@ -120,8 +119,8 @@ const library = (() => {
     if(text) preview='<pre class="lib-text">正在读取文件…</pre>';
     if(item.kind==='image') preview=`<img class="preview lib-image" src="${url}" alt="${e(item.name)}">`;
     if(['audio','video'].includes(item.kind)) preview=`<${item.kind} class="preview" src="${url}" controls></${item.kind}>`;
-    modal(item.name,`${preview}<p class="metadata">Workspace/${e(path)} · ${size(item.size)}</p>
-      <div class="actions section"><a class="link-button small" href="${url}&amp;download=1" download>下载文件</a></div>`);
+    modal(item.name,`${preview}<p class="metadata">Workspace/${e(path)}${item.size==null?'':' · '+size(item.size)}</p>
+      <div class="actions section">${fileReference({path})}<a class="link-button small" href="${url}&amp;download=1" download>下载文件</a></div>`);
     if(!text) return;
     const box=$('#dialog .lib-text');
     if(!item.size) {box.textContent='文件为空';return;}
@@ -267,7 +266,7 @@ const library = (() => {
       ${note?.description?`<p class="copy">${e(note.description)}</p>`:''}
       <p class="metadata">${e(meta)}</p>
       <div class="line">${steps}<div class="actions">${origin?workflowLink(origin):''}${button('lib-edit','编辑信息')}
-      <a class="link-button small" href="${e(url+(item.path?'&':'?')+'download=1')}" download>下载原图</a></div></div></div>`);
+      ${fileReference(item)}<a class="link-button small" href="${e(url+(item.path?'&':'?')+'download=1')}" download>下载原图</a></div></div></div>`);
   }
   function slide(step) {
     const {index,items}=state.slide;
@@ -356,5 +355,8 @@ const library = (() => {
     slide(ev.key==='ArrowLeft'?-1:1);
   });
   $('#dialog').addEventListener('close',()=>{ if(state) state.slide=null; });
-  return {view,click,reset,edited};
+  function previewImage(path) {
+    return previewFile(path,{name:leaf(path),kind:'image'});
+  }
+  return {view,click,reset,edited,workspaceUrl,previewImage};
 })();

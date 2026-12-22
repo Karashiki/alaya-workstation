@@ -9,6 +9,7 @@ const syncUI=(()=>{
     const current=find(projectId);
     return !!(current?.readOnly || current?.incompatible);
   };
+  const queueHeld=()=>!!find(projectId)?.holdQueue;
   const mismatch=p=>p.compatibilityError || '工作站版本不兼容，请先更新工作站再交接。';
   const mine=p=>!!deviceId && p.ownerId===deviceId;
   const requested=p=>!!deviceId && p.request?.from===deviceId;
@@ -167,11 +168,11 @@ const syncUI=(()=>{
       const result=await res.json();
       if(!Array.isArray(result.projects)) throw new Error();
       if(n!==seq) return;
-      const previous=readOnly();
+      const previous=readOnly(),held=queueHeld();
       deviceId=result.deviceId;
       projects=result.projects;
       failure='';
-      if(previous!==readOnly() && loaded) draw();
+      if(loaded && (previous!==readOnly() || held!==queueHeld())) draw();
     } catch {
       if(n!==seq) return;
       failure='无法读取同步状态。请确认本地工作站已启动。';
@@ -441,5 +442,5 @@ const syncUI=(()=>{
     return run(op,args);
   }
   document.addEventListener('DOMContentLoaded',poll);
-  return {click,submit,header,readOnly};
+  return {click,submit,header,readOnly,queueHeld};
 })();

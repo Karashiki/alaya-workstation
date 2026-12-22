@@ -16,7 +16,8 @@
 .lib-table tr:hover { background:#f1eee5; }
 .lib-table .lib-date { width:184px; }
 .lib-table :is(th,td):nth-child(3) { width:110px; text-align:right; }
-.lib-table :is(th,td):last-child { width:80px; text-align:center; }
+.lib-table :is(th,td):last-child { width:136px; text-align:center; white-space:nowrap; }
+.lib-table button[data-action="file-reference"] { padding:5px 6px; min-width:54px; font-size:12px; }
 .lib-table a { color:var(--green); text-underline-offset:3px; padding:6px; }
 .lib-table .lib-folder { position:relative; }
 .lib-folder .lib-name::after { content:""; position:absolute; inset:0; }
@@ -86,7 +87,7 @@ dialog:has(.lib-viewer) { width:min(980px,calc(100vw - 26px)); }
   .lib-table :is(th,td) { padding-inline:5px; }
   .lib-table th:first-child { padding-left:10px; }
   .lib-table :is(th,td):nth-child(3) { width:72px; }
-  .lib-table :is(th,td):last-child { width:54px; }
+  .lib-table :is(th,td):last-child { width:108px; }
   .lib-name { padding:11px 9px; gap:7px; font-size:13px; }
   .lib-albums,.lib-photos { gap:8px; padding:10px; grid-template-columns:repeat(2,minmax(0,1fr)); }
   .lib-album { padding:5px 5px 10px; gap:6px; }

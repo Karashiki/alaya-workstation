@@ -39,7 +39,7 @@ export function analyzeUsage(raw) {
   const steps=raw.runs.map(r=>{
     const fallback=r.configuredModel?r.configuredModel+'（配置）':r.engine;
     const step={
-      index:r.index,workerId:r.workerId,worker:r.worker,employeeNo:r.employeeNo,kind:kinds[r.kind] || '其他',
+      index:r.index,workerId:r.workerId,worker:r.worker,employeeNo:r.employeeNo,kind:r.phaseLabel || kinds[r.kind] || '其他',
       model:r.model || fallback,source:r.source,childTotal:r.childUsage?.total_tokens ?? null,
       status:states[r.status] || r.status,attempt:r.attempt,fork:r.newFork,started:!!r.startedAt,
       ...metrics(r.usage,r.responses,r.responseCountUnknown)
@@ -68,6 +68,10 @@ export function analyzeUsage(raw) {
     (seconds>=60?Math.floor(seconds/60)%60+' 分 ':'')+seconds%60+' 秒';
   const warnings=[...raw.warnings];
   const summary=[];
+  if(totals.cached==null && steps.some(s=>s.cached!=null)) {
+    const known=aggregate(steps.filter(s=>s.cached!=null));
+    summary.push('仅 '+known.covered+' 次执行提供缓存明细，已知缓存输入 '+number(known.cached)+'，未缓存输入 '+number(known.uncached)+'，未缓存输入加输出 '+number(known.net)+'。其余执行未计入这三项。');
+  }
   if(children.length) {
     const child=aggregate(children);
     summary.push('已计入 '+raw.totals.childThreads+' 个子智能体的 '+number(child.responses)+' 次响应，共 '+
@@ -127,10 +131,10 @@ export function usageMarkdown(report) {
     ...report.summary.map(s=>'- '+literal(s)),''];
   for(const [title,groups] of [['来源',report.sources],['工位',report.workers],['工作环节',report.phases],['模型',report.models]]) {
     if(!groups.length) continue;
-    lines.push('## 按'+title+'统计','','| '+title+' | 已统计 / 执行 | 响应 | 总 Token | 占比 | 未缓存输入 | 输出 | 未缓存输入＋输出 |',
-      '|---|---:|---:|---:|---:|---:|---:|---:|');
+    lines.push('## 按'+title+'统计','','| '+title+' | 已统计 / 执行 | 响应 | 总 Token | 占比 | 缓存输入 | 未缓存输入 | 输出 | 其中推理 | 未缓存输入＋输出 |',
+      '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
     for(const g of groups) lines.push('| '+literal(g.name)+' | '+g.covered+' / '+g.count+' | '+
-      [g.responses,g.total,g.share,g.uncached,g.output,g.net].map(number).join(' | ')+' |');
+      [g.responses,g.total,g.share,g.cached,g.uncached,g.output,g.reasoning,g.net].map(number).join(' | ')+' |');
     lines.push('');
   }
   if(report.children.length) {
@@ -141,11 +145,11 @@ export function usageMarkdown(report) {
       [c.turns,c.responses,c.input,c.cached,c.output,c.total,c.net].map(number).join(' | ')+' |');
     lines.push('');
   }
-  lines.push('## 执行明细','','| 步骤 | 工位 | 环节 | 模型 | 状态 | 响应 | 输入 | 缓存输入 | 输出 | 总 Token | 其中子智能体 | 未缓存输入＋输出 |',
-    '|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|');
+  lines.push('## 执行明细','','| 步骤 | 工位 | 环节 | 模型 | 状态 | 响应 | 输入 | 缓存输入 | 未缓存输入 | 输出 | 其中推理 | 总 Token | 其中子智能体 | 未缓存输入＋输出 |',
+    '|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
   for(const s of report.steps) lines.push('| '+[s.index,s.worker,s.kind,s.model,s.status+
     (s.fork?' · 分支':'')+(s.attempt>1?' · 重试':'')].map(literal).join(' | ')+' | '+
-    [s.responses,s.input,s.cached,s.output,s.total,s.childTotal,s.net].map(number).join(' | ')+' |');
+    [s.responses,s.input,s.cached,s.uncached,s.output,s.reasoning,s.total,s.childTotal,s.net].map(number).join(' | ')+' |');
   if(report.warnings.length) lines.push('','## 需要核对的记录','',...report.warnings.map(w=>'- '+literal(w)));
   return [...lines,'','## 统计口径','',report.scope,''].join('\n');
 }

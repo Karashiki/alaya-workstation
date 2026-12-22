@@ -48,8 +48,9 @@ function prepare({room,project,workers,runs,now},warnings) {
   return selected.map((r,i)=>{
     const w=staff.get(r.workerId);
     const engine=r.engine || w?.engine;
+    const phaseLabel=({package:'打包',slice:'切图',integrate:'工程接入',design:'设计'})[r.phase] || (r.visualReview?'视觉复核':undefined);
     const run={index:i+1,id:r.id,worker:w?.name || '未知员工',workerId:r.workerId,employeeNo:w?.employeeNo,engine,
-      step:r.adjustment?'变更判断':r.visualReview?'视觉复核':steps[r.kind] || '会议任务',kind:r.kind,status:r.status,revision:r.originalRevision || r.roomRevision,
+      phaseLabel,step:phaseLabel || (r.adjustment?'变更判断':steps[r.kind] || '会议任务'),kind:r.kind,status:r.status,revision:r.originalRevision || r.roomRevision,
       attempt:r.attempt ?? 1,createdAt:r.createdAt,startedAt:r.startedAt ?? null,endedAt:r.endedAt ?? null,
       startShanghai:local(r.startedAt),endShanghai:local(r.endedAt),configuredModel:modelName(r.model),
       storedPromptChars:r.prompt?.length ?? 0,warnings:[]};

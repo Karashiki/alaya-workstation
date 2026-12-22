@@ -656,7 +656,7 @@ const conversations = (() => {
         }
         case 'cv-append': return choose({mode:'append',taskId:id});
         case 'cv-unquote': return choose({mode:'auto'});
-        case 'cv-unlink': refs.delete(workerId); draw(); return;
+        case 'cv-unlink': saveRefs(workerId,[]); draw(); return;
         case 'cv-support': return support(id,ctx);
         case 'cv-file': return openFile(byId('artifacts',id));
         case 'cv-meeting':
@@ -738,7 +738,7 @@ const conversations = (() => {
     if((drafts.get(id)||'').trim()===draft) {
       drafts.delete(id);
       if(hints.get(id)===hint) hints.delete(id);
-      if(refs.get(id)===linked) refs.delete(id);
+      if(refs.get(id)===linked) saveRefs(id,[]);
     }
     if(workerId===id && tab==='workers') {
       draw();

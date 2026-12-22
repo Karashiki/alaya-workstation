@@ -32,7 +32,7 @@ export function extraHostCatalog(room,groups,listed,budget=8000,visible=Object.v
   const current=new Set(wave.filter(e=>e.role==='worker').flatMap(e=>e.artifactIds || []));
   const inputs=new Set(entries.flatMap(e=>e.inputIds || []).slice(-32));
   const mentions=entries.slice(-24).map(e=>e.text || '').join('\n').toLowerCase();
-  const findings=wave.filter(e=>e.role==='worker' && ['revise','blocked'].includes(e.verdict))
+  const findings=wave.filter(e=>e.role==='worker' && ['revise','blocked','missing'].includes(e.verdict))
     .map(e=>e.text.toLowerCase());
   const age=new Map();
   for(const {files,batch} of visibleBatches(room,visible)) {

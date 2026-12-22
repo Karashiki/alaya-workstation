@@ -62,7 +62,7 @@ button.cv-link:hover, button.cv-task-title:hover { color: var(--red-dark); text-
 .cv-composer .line > button, .room-composer .line > button { flex-shrink: 0; }
 .draft-files { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(170px,100%),1fr)); gap: 6px; max-height: 106px; margin-bottom: 7px; overflow-y: auto; }
 .draft-file { min-width: 0; display: flex; align-items: center; gap: 7px; padding: 5px; background: #fffefa; border: 1px solid var(--light-rule); }
-.draft-file img, .draft-file .file-ext { flex: none; width: 36px; height: 36px; object-fit: cover; background: var(--paper); }
+.draft-file img, .draft-file .file-ext, .ref-thumb { flex: none; width: 36px; height: 36px; object-fit: cover; background: var(--paper); }
 .draft-file .file-ext { display: grid; place-items: center; font: 600 10px var(--mono); color: var(--green); background: #e7eee8; }
 .draft-file > div { flex: 1; min-width: 0; }
 .draft-file strong, .draft-file small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

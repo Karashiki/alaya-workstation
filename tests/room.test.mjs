@@ -21,6 +21,7 @@ async function fixture(t,scenario,{deepseek=false,availability=()=>({codex:true,
   const calls=[];
   const errors=[];
   const ctx={
+    workspace:()=>store.sharedWorkspace(projectId),
     calls, staff:()=>store.rows('workers'), room:()=>store.get('meetings',meetingId),
     rows:table=>store.rows(table),
     file:name=>{const a=store.rows('artifacts').find(a=>a.name===name);assert.ok(a,'缺少交付 '+name);return a;}
@@ -54,6 +55,48 @@ async function fixture(t,scenario,{deepseek=false,availability=()=>({codex:true,
     const r=act('meeting.open',{projectId,text,artifactIds});meetingId=r.id;return r;
   },restart:async()=>{await close();open();}};
 }
+
+test('workspace references resolve at send time and preserve previous versions',async t=>{
+  const app=await fixture(t,async()=>reply(decision('ask','请确认范围')));
+  const file=join(app.workspace(),'说明.md'), key='workspace:说明.md';
+  await writeFile(file,'first');
+  await writeFile(join(app.workspace(),'.env'),'hidden');
+  for(const path of ['../说明.md','.env','missing.md']) {
+    assert.throws(()=>app.start('检查',['workspace:'+path]),/无法引用工作区文件/);
+  }
+  const first=app.start('初版',[key]).entries[0].artifactIds[0];
+  await app.until('clarify');
+  const send=()=>app.act('meeting.say',{text:'复查',artifactIds:[first,key]}).entries.findLast(e=>e.role==='user').artifactIds;
+  assert.deepEqual(send(),[first]);
+  await app.until('clarify');
+  await writeFile(file,'second');
+  const ids=send();
+  assert.equal(ids.length,2);
+  assert.equal(ids[0],first);
+  assert.notEqual(ids[1],first);
+  await app.until('clarify');
+});
+
+test('manual titles survive restart and PM updates without changing execution state',async t=>{
+  const app=await fixture(t,async()=>reply(decision('ask','请确认范围')));
+  app.start('原始需求');
+  const m=await app.until('clarify');
+  const rename=title=>app.act('task.rename',{title,titleRevision:0});
+  assert.throws(()=>rename('  '),/请填写/);
+  assert.throws(()=>rename('a'.repeat(151)),/过长/);
+  assert.throws(()=>rename('两行\n标题'),/换行/);
+  rename('  用户命名  ');
+  assert.equal(app.room().revision,m.revision);
+  assert.deepEqual(app.room().entries,m.entries);
+  assert.deepEqual(app.room().runIds,m.runIds);
+  await app.restart();
+  assert.equal(app.room().title,'用户命名');
+  assert.throws(()=>rename('旧页面的标题'),/其他页面/);
+  app.act('meeting.say',{text:'按上次约定继续'});
+  const next=await app.until('clarify');
+  assert.equal(next.title,'用户命名');
+  assert.equal(app.rows('tasks').find(x=>x.id===m.taskId).title,next.title);
+});
 
 test('meeting attachments are scoped to each user turn and can be handed to a worker',async t=>{
   let plans=0;
@@ -177,6 +220,51 @@ test('meeting work and structured review can annotate their own images without l
   const room=await app.until('review');
   assert.deepEqual(app.rows('imageNotes').map(n=>n.purpose),['final','preview']);
   assert.deepEqual(room.entries.filter(e=>e.role==='worker').map(e=>e.text),['页面已完成。','验收通过。']);
+});
+
+test('design, packaging and slicing isolate native history while same-phase revisions resume',async t=>{
+  let n=0;
+  const phases=['design','package','design','slice'];
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    if(kind==='coordinate') {
+      if(n===4) return reply(decision('ask','等确认'));
+      return reply(decision('dispatch','按阶段制作',[{...assign(ctx.staff()[1],'work','按要求执行'),phase:phases[n]}]));
+    }
+    assert.equal(args.threadId,n===2?'design-id':undefined);
+    await args.onThread(phases[n++]+'-id');
+    return {text:'阶段完成'};
+  });
+  app.start('分阶段制作');
+  await app.until('clarify');
+  assert.equal(n,4);
+});
+
+test('missing same-version evidence is available to PM and repeated missing pauses without rejecting the product',async t=>{
+  let plans=0;
+  const evidence='图'.repeat(840)+'原始核对内容'+'表'.repeat(550);
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    const [author,reviewer]=ctx.staff();
+    if(kind==='work') {
+      await writeFile(join(args.cwd,'hud.png'),png);
+      return {text:evidence};
+    }
+    if(kind==='review') {
+      assert.ok(args.outputSchema.properties.verdict.enum.includes('missing'));
+      assert.ok(args.prompt.includes(evidence));
+      return reply({verdict:'blocked',note:'因节选截断，缺少原文，请补充核对项。'});
+    }
+    if(++plans===1) return reply(decision('dispatch','绘制',[assign(author,'work','提交图')]));
+    if(plans===3) assert.ok(args.prompt.includes(evidence));
+    return reply(decision('dispatch','核对',[assign(reviewer,'visual','核对图片',ctx.file('hud.png').id)]));
+  });
+  app.start('交接核对');
+  const room=await app.until('clarify');
+  const review=room.reviews[app.staff()[1].id];
+  assert.equal(review.verdict,'missing');
+  assert.deepEqual(review.rejectedIds,[]);
+  assert.deepEqual(review.blockedIds,[app.file('hud.png').id]);
+  assert.equal(plans,3);
+  assert.match(room.entries.at(-1).text,/暂停重复派单/);
 });
 
 for(const verdict of ['blocked','revise']) {

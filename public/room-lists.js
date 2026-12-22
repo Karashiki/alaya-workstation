@@ -110,7 +110,7 @@ const roomLists=(()=>{
       <button type="button" class="rl-preview" data-action="rl-preview" data-id="${e(a.id)}" title="${e(path)}">
         <span><strong>${name}</strong>${folder}${a.deleted?'<small>删除前快照</small>':''}</span><span>预览</span>
       </button>
-      <a class="rl-download link-button small" href="${e(fileUrl(a.id))}?download=1" download aria-label="下载 ${name}">下载</a>
+      ${fileReference(a)}<a class="rl-download link-button small" href="${e(fileUrl(a.id))}?download=1" download aria-label="下载 ${name}">下载</a>
     </div>`;
   }
   function renderPage(page) {

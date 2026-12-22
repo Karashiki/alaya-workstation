@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { workspaceEnabled } from './providers.mjs';
 import { namedTransfer } from './meeting-transfer.mjs';
-import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxHandoffFiles, meetingThreadKey, passiveText, staffList, workerPrompt } from './room-context.mjs';
-import { environmentBlockNotice, isEnvironmentBlock } from './review-block.mjs';
+import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxHandoffFiles, meetingThreadKey, passiveText, staffList, workerPrompt, workPhase } from './room-context.mjs';
+import { environmentBlockNotice, reviewVerdict } from './review-block.mjs';
 import { reviewImageNotes } from './image-delivery.mjs';
 
 const text = {type:'string'};
@@ -15,8 +15,8 @@ const decisionSchema = {
     reviewerIds:strings,artifactIds:handoffFiles,
     assignments:{type:'array',items:{
       type:'object',additionalProperties:false,
-      properties:{workerId:text,kind:{type:'string',enum:['work','art','review']},instruction:text,artifactIds:handoffFiles},
-      required:['workerId','kind','instruction','artifactIds']
+      properties:{workerId:text,kind:{type:'string',enum:['work','art','review','visual']},phase:{type:'string',enum:['work','design','package','slice','integrate']},instruction:text,artifactIds:handoffFiles},
+      required:['workerId','kind','phase','instruction','artifactIds']
     }}
   },
   required:['title','summary','action','deliveryType','assignments','reviewerIds','artifactIds']
@@ -35,7 +35,7 @@ const lookupSchema = {
 };
 const reviewSchema = {
   type:'object',additionalProperties:false,
-  properties:{verdict:{type:'string',enum:['pass','revise','blocked']},note:text,imageNotes:reviewImageNotes},
+  properties:{verdict:{type:'string',enum:['pass','revise','missing','blocked']},note:text,imageNotes:reviewImageNotes},
   required:['verdict','note','imageNotes']
 };
 const active = new Set(['queued','running','waiting']);
@@ -119,8 +119,14 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     }
     selectedArtifacts(room,inputs,worker);
     const next=patch(room,{entries:acknowledged(room.entries),singleRound:true});
-    const prompt=workerPrompt(next,worker,'room-work',instruction,inputs,{shared:usesShared(worker)});
-    const run=addRun(next,worker,'room-work',prompt,instruction,inputs,null,false,{directMember:true,source:'user'});
+    const prior=room.entries.findLast(e=>!e.superseded && e.role==='worker' && e.workerId===worker.id && e.runId);
+    let phase=workPhase('room-work',instruction);
+    if(phase==='work' && prior && /^(?:请)?(?:继续|接着|再改|再试|微调|沿用|按刚才)/.test(instruction.trim())) {
+      const last=row('runs',prior.runId);
+      if(last.directMember && last.roomId===room.id && last.phase) phase=last.phase;
+    }
+    const prompt=workerPrompt(next,worker,'room-work',instruction,inputs,{shared:usesShared(worker),phase});
+    const run=addRun(next,worker,'room-work',prompt,instruction,inputs,null,false,{directMember:true,source:'user',phase});
     return saveStatus(next,'working',{workerIds:[...new Set([...room.workerIds,worker.id])],
       runIds:[...room.runIds,run.id],activeRunIds:[run.id]});
   }
@@ -136,6 +142,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const run=schedule(w,kind,prompt,{
       roomId:room.id,roomRevision:room.revision,roomRole:kind==='room-coordinate'?'coordinator':'worker',
       taskId:room.taskId,itemId,displayPrompt:brief,artifactIds,attempt:previous ? (previous.attempt || 1)+1 : 1,
+      ...(kind==='room-coordinate'?{}:{phase:previous?.phase || workPhase(kind,brief)}),
       ...(visualReview ? {visualReview:true} : {}),...(previous ? {shared:!!previous.shared} : {}),...fields
     });
     const task=row('tasks',room.taskId);
@@ -318,8 +325,8 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     try { inputs=selectedArtifacts({...room,inputIds},[...new Set([...run.artifactIds,...matched])],to); }
     catch(error) { throw invalid(error.message,409); }
     const reviewing=run.kind==='room-review';
-    const visualReview=reviewing && (run.visualReview || inputs.some(id=>row('artifacts',id).kind==='image') ||
-      !!visualThread(room,to));
+    const visualReview=reviewing && (run.visualReview || (to.engine==='codex' && (inputs.some(id=>row('artifacts',id).kind==='image') ||
+      !!visualThread(room,to))));
     if((run.kind==='art' || visualReview) && to.engine!=='codex') throw invalid('绘图或视觉复核需要 Codex 员工',409);
     let reviewerIds=room.reviewerIds;
     const reviews={...room.reviews};
@@ -336,7 +343,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const next=saveStatus(room,'working',{entries:history,inputIds,revision:room.revision+1,waves:0,
       reviewerIds,reviews,workerIds:[...new Set([...room.workerIds,to.id])],
       transfers:[...(room.transfers || []),handoff]});
-    const prompt=workerPrompt(next,to,run.kind,brief,inputs,{visualReview,shared:usesShared(to)});
+    const prompt=workerPrompt(next,to,run.kind,brief,inputs,{visualReview,shared:usesShared(to),phase:run.phase});
     return applyPlan(next,jobs.map(r=>r.id),[{runId,action:'update',to,brief,inputs,prompt,visualReview}],history);
   }
   function selectedArtifacts(room,ids,worker) {
@@ -381,7 +388,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       const sameFiles=inputs.length===run.artifactIds.length && inputs.every((id,i)=>id===run.artifactIds[i]);
       const visualReview=run.visualReview || (run.kind==='room-review' && worker.engine==='codex' &&
         inputs.some(id=>row('artifacts',id).kind==='image'));
-      const prompt=workerPrompt(room,worker,run.kind,brief,inputs,{visualReview,shared:run.shared});
+      const prompt=workerPrompt(room,worker,run.kind,brief,inputs,{visualReview,shared:run.shared,phase:run.phase});
       return {runId,action,brief,inputs,prompt,visualReview,
         steer:sameFiles && run.engine==='codex' && run.status==='running' && !run.unconfirmed};
     });
@@ -421,7 +428,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
         notice('送达或文件恢复结果不明，已暂停改派。请核对执行记录及文件后再发言。');
       } else if(action==='update') {
         replacement=addRun(room,to || w,run.kind,prompt,brief,inputs,null,visualReview,
-          {replaces:runId,...(to?{transferredFrom:w.id}:{queueOrder:run.queueOrder,shared:!!run.shared})});
+          {replaces:runId,phase:run.phase || workPhase(run.kind,brief),...(to?{transferredFrom:w.id}:{queueOrder:run.queueOrder,shared:!!run.shared})});
         activeIds.add(replacement.id);
         runIds.push(replacement.id);
         if(to) notice('已转交给 '+to.name+'。'+(['running','waiting'].includes(run.status)?
@@ -457,23 +464,26 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     for(const a of assignments) {
       const w=roster.find(w=>w.id===a.workerId);
       if(room.assistance && a.workerId===room.requesterId) throw new Error('协助事项不能派回原任务负责人');
-      if(!w || !['work','art','review'].includes(a.kind)) throw new Error('分工中有无效的员工或任务类型');
+      if(!w || !['work','art','review','visual'].includes(a.kind)) throw new Error('分工中有无效的员工或任务类型');
       if(a.kind==='art' && w.engine!=='codex') throw new Error('绘图任务需要 Codex 员工');
       const instruction=requiredText(a.instruction,'任务要求');
       const inputs=selectedArtifacts(room,a.artifactIds,w);
-      const kind={work:'room-work',review:'room-review',art:'art'}[a.kind];
+      const kind={work:'room-work',review:'room-review',visual:'room-review',art:'art'}[a.kind];
+      if(a.kind==='visual' && inputs.some(id=>row('artifacts',id).workerId===w.id)) throw new Error('独立视觉复核须交给作品作者以外的 Codex 员工');
+      if(a.kind==='visual' && w.engine!=='codex') throw new Error('视觉复核需要 Codex 员工，请将机制审核和看图分开派发');
+      const phase=workPhase(kind,instruction,a.phase);
       // Review sees the selected originals, not a replay of the drawing session.
       // Keep using the same review history on follow-ups, including a ZIP-only handoff.
       const visualReview=kind==='room-review' && w.engine==='codex' && Boolean(
-        visualThread(room,w) || inputs.some(id=>row('artifacts',id).kind==='image') ||
-        row('tasks',room.taskId).items.some(item=>item.workerId===w.id && item.kind==='art'));
-      const prompt=workerPrompt(room,w,kind,instruction,inputs,{visualReview,shared:usesShared(w)});
-      const run=addRun(room,w,kind,prompt,instruction,inputs,null,visualReview);
+        a.kind==='visual' || (!a.phase && (visualThread(room,w) || inputs.some(id=>row('artifacts',id).kind==='image') ||
+        row('tasks',room.taskId).items.some(item=>item.workerId===w.id && item.kind==='art'))));
+      const prompt=workerPrompt(room,w,kind,instruction,inputs,{visualReview,shared:usesShared(w),phase});
+      const run=addRun(room,w,kind,prompt,instruction,inputs,null,visualReview,{phase});
       ids.push(run.id);
       workerIds.add(w.id);
     }
     // Version hints only. Never use them for authorization or review coverage.
-    const reviews=assignments.filter(a=>a.kind==='review');
+    const reviews=assignments.filter(a=>a.kind==='review' || a.kind==='visual');
     return saveStatus(room,'working',{activeRunIds:ids,runIds:[...room.runIds,...ids],workerIds:[...workerIds],
       ...(reviews.length?{candidateIds:[...new Set(reviews.flatMap(a=>a.artifactIds))]}:{})});
   }
@@ -487,7 +497,8 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       }
       return coordinate(room,undefined,[...(run.catalogQueries || []),catalogQuery(d.lookup)]);
     }
-    const summary=requiredText(d.summary,'主持人发言'),title=requiredText(d.title,'会议名',150);
+    const summary=requiredText(d.summary,'主持人发言');
+    const title=room.titleRevision ? room.title : requiredText(d.title,'会议名',150);
     const ids=d.reviewerIds || [];
     const roster=staff(room);
     if(!Array.isArray(ids) || ids.some(id=>!roster.some(w=>w.id===id))) throw new Error('指定的审阅人无效');
@@ -505,7 +516,8 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     if(!contributors.length) throw new Error('还没有员工完成工作，无法提交验收');
     const related=new Set(contributors.flatMap(e=>[...e.artifactIds,...(e.inputIds || [])]));
     if(artifacts.some(id=>!related.has(id))) throw new Error('待验收版本尚未由参会员工交付或审阅');
-    if(Object.values(room.reviews).some(r=>r.verdict!=='pass' || artifacts.some(id=>r.rejectedIds?.includes(id)))) {
+    if(Object.values(room.reviews).some(r=>r.verdict==='missing')) throw new Error('审阅资料不全，请补齐同版证据后复核');
+    if(Object.values(room.reviews).some(r=>r.verdict!=='pass' || artifacts.some(id=>r.rejectedIds?.includes(id) || r.blockedIds?.includes(id)))) {
       throw new Error('审阅人退回了稿件，请先按意见修订并交给原审阅人复核');
     }
     const covered=new Set();
@@ -520,11 +532,15 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
   function recordReview(reviews,run,verdict,note) {
     const prior=reviews[run.workerId];
     const approved=new Set(prior?.artifactIds || []),rejected=new Set(prior?.rejectedIds || []);
+    const blocked=new Set(prior?.blockedIds || []);
     for(const id of run.artifactIds || []) {
+      if(verdict==='missing' || verdict==='blocked') blocked.add(id);
+      else blocked.delete(id);
       if(verdict==='pass') {approved.add(id);rejected.delete(id);}
-      else {approved.delete(id);rejected.add(id);}
+      else {approved.delete(id);if(verdict==='revise') rejected.add(id);}
     }
-    reviews[run.workerId]={verdict,note,artifactIds:[...approved],rejectedIds:[...rejected]};
+    reviews[run.workerId]={verdict,note,
+      ...(blocked.size?{blockedIds:[...blocked]}:{}),artifactIds:[...approved],rejectedIds:[...rejected]};
   }
   function writeWorkerResult(room,run,result,artifacts) {
     const outputIds=artifacts.filter(a=>!a.deleted).map(a=>a.id);
@@ -533,9 +549,9 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     let verdict;
     if(run.kind==='room-review') {
       const d=readObject(result);
-      if(!['pass','revise','blocked'].includes(d.verdict)) throw new Error('审阅结论必须是通过、返修或环境受阻');
+      if(!['pass','revise','missing','blocked'].includes(d.verdict)) throw new Error('审阅结论必须是通过、返修、待补资料或环境受阻');
       text=requiredText(d.note,'审阅意见');
-      verdict=d.verdict==='pass'?'pass':isEnvironmentBlock(d.verdict,text)?'blocked':'revise';
+      verdict=reviewVerdict(d.verdict,text);
       if(run.roomRevision===room.revision) recordReview(reviews,run,verdict,text);
     }
     return patch(room,{reviews,entries:[...room.entries,entry('worker',text,{
@@ -566,6 +582,14 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     // and keep actionable product changes on the regular revision path.
     const reviews=new Set(runs.filter(r=>r.kind==='room-review' && r.roomRevision===room.revision).map(r=>r.id));
     const reports=room.entries.filter(e=>reviews.has(e.runId) && e.verdict);
+    // One evidence request can go back to the PM. Do not cycle if a
+    // second review of the same version still lacks the required material.
+    const repeated=reports.find(e=>e.verdict==='missing' && room.entries.some(prev=>
+      prev!==e && !prev.superseded && prev.verdict==='missing' && prev.workerId===e.workerId &&
+      prev.inputIds?.length===e.inputIds.length && prev.inputIds.every(id=>e.inputIds.includes(id)) &&
+      row('runs',prev.runId).roomRevision===room.revision));
+    if(repeated && !reports.some(e=>e.verdict==='revise')) return saveStatus(room,'clarify',{
+      activeRunIds:[],entries:[...room.entries,entry('system','同版复核仍缺资料，已暂停重复派单。请按上方审阅记录补充缺项。',{artifactIds:repeated.inputIds})]});
     const blocked=reports.filter(e=>e.verdict==='blocked');
     if(blocked.length && !reports.some(e=>e.verdict==='revise')) {
       const artifactIds=[...new Set(blocked.flatMap(e=>e.inputIds || []))];

@@ -308,6 +308,15 @@ async function codexTurnSettings(client, directory, threadId, settings) {
   return { ...(model ? { model } : {}), ...(reasoningEffort ? { effort: reasoningEffort } : {}) }
 }
 
+// Match tool diagnostics only. A failed assertion or a timeout in application
+// code does not prove the browser or display itself is unavailable.
+function environmentFailure(item) {
+  const diagnostic=[item.aggregatedOutput,item.error?.message,item.failure?.message]
+    .filter(x=>typeof x==='string').join(' ');
+  if(/(?:GPU process (?:isn't usable|launch failed)|no (?:usable )?display|missing X server|GPU进程不可用)/i.test(diagnostic)) return '显示环境';
+  if(/(?:chrome|chromium|msedge|browserType\.launch|浏览器|DevToolsActivePort|DevTools endpoint).{0,80}(?:启动失败|启动超时|无法启动|超时|timed? ?out|timeout|failed to (?:start|launch)|doesn't exist|not found)|failed to launch (?:the )?browser/i.test(diagnostic)) return '浏览器启动';
+}
+
 async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, onSteer, readOnly, terminalSandbox, workerId, meetingSession, onHealthProbe, onActivity, onTiming, unityBuild }) {
   const start = performance.now()
   const timing = { toolCount:0, toolMs:0 }
@@ -330,6 +339,8 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   let streamedItem
   const accumulated = new Map()
   const unavailableTools = new Set()
+  let lastFailure, packageCalls=0
+  const warned=new Set()
   let notifications = Promise.resolve()
   const {pool, roomId, topic, prefix, direct, history} = meetingSession || {}
   const sandbox = codexSandboxMode(readOnly, terminalSandbox)
@@ -345,6 +356,17 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   let submitting = false
   let terminalSeen = false
   const turnReady = Promise.withResolvers()
+  // A steer is scoped to this turn. Do not cancel the entire job and lose files.
+  async function remind(turnId,reason,text) {
+    if (warned.has(reason) || signal.aborted || terminalSeen) return
+    warned.add(reason)
+    let delivered=false
+    try {
+      const reply=await client.request('turn/steer',{threadId,expectedTurnId:turnId,input:[{type:'text',text}]},5000)
+      delivered=reply.turnId===turnId
+    } catch { /* The turn may have just ended. Never retry the model request. */ }
+    await onEvent(reason+(delivered?'，已通知员工核对范围并停止重复排障':'，未确认止损提示送达'))
+  }
   let nativeBuild = canBuild && warm?.nativeBuild !== false
   const buildCalls = new Set()
   let building = false
@@ -417,6 +439,13 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       }
       if (method === 'item/completed') {
         const item = params.item
+        // Wrapped tools sometimes report success even when the nested browser
+        // cannot start. A scope reminder must not assert that the test failed.
+        if (meetingSession?.phase==='package' && !readOnly && !direct &&
+          ['commandExecution','mcpToolCall','dynamicToolCall','customToolCall'].includes(item.type) &&
+          ++packageCalls===12 && !warned.size) {
+          await remind(expected,'打包已调用工具 12 次','核对本次打包范围。若已验证解压、依赖和路径，请交付。仅在明确要求时继续实测。同类环境故障已出现两次时停止该项排障，列出未验项，保留现有成果。')
+        }
         if (tools.has(item.id)) {
           timing.toolMs += Number.isSafeInteger(item.durationMs) && item.durationMs >= 0 ? item.durationMs : elapsed(tools.get(item.id))
           tools.delete(item.id)
@@ -427,12 +456,20 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
           const label = command ? '命令执行' : '文件修改'
           const exit = command && Number.isSafeInteger(item.exitCode) ? item.exitCode : null
           const declined = item.status === 'declined'
+          if(command && exit===0 && item.status!=='failed') lastFailure=undefined
           if (declined || item.status === 'failed' || (exit !== null && exit !== 0)) {
             // Inspect only failed tool diagnostics. Never publish commands, file
             // paths, patches or output, or infer failure from the model's prose.
             const diagnostics = [item.aggregatedOutput, item.error?.message ?? item.error, item.failure?.message ?? item.failure]
             const unavailable = !declined && diagnostics.some(text => typeof text === 'string' && isProvisioningFailure(text))
             if (unavailable) unavailableTools.add(item.type)
+            if (command && roomId && !direct && !readOnly && !declined && !unavailable) {
+              const fault=environmentFailure(item)
+              if (fault && lastFailure===fault) {
+                await remind(expected,fault+'连续失败',fault+'连续失败两次。停止这项环境排障，保留成果，报告未验证项和依据，仅继续无关工作。')
+              }
+              lastFailure=fault
+            }
             const reason = unavailable ? '运行环境不可用' : declined ? '未获批准' : exit !== null ? '退出码 ' + exit : ''
             await onEvent(label + '失败' + (reason ? '（' + reason + '）' : ''))
           } else if ((item.status === 'completed' || exit === 0) && unavailableTools.delete(item.type)) {

@@ -52,6 +52,7 @@ test('delivered previews and accepted meetings use the same numbers in the dialo
 test('missing usage, unavailable caches and unavailable response counts are not treated as zero',async()=>{
   const {store,data}=records();
   delete data.runs[0].modelUsage;
+  data.runs[1].modelUsage={...data.runs[1].modelUsage};
   delete data.runs[1].modelUsage.cached_input_tokens;
   data.runs[1].engine='gemini';
   const read=createUsageReader(store);
@@ -59,6 +60,7 @@ test('missing usage, unavailable caches and unavailable response counts are not 
   assert.equal(r.partial,true);
   assert.equal(r.coverage,'2 / 3');
   assert.equal(r.totals.total,200);
+  assert.ok(r.summary.some(x=>x.includes('仅 1 次执行提供缓存明细')));
   assert.equal(r.totals.net,null);
   assert.equal(r.totals.responses,null);
   assert.equal(r.steps[1].total,null);

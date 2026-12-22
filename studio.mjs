@@ -532,7 +532,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       if(run.roomId) threadId=roomOptions.threadId;
       if(run.roomId && w.engine==='codex') {
         roomOptions.readOnly=run.kind==='room-coordinate';
-        roomOptions.meetingSession={pool:meetingSessions,roomId:run.roomId,topic:run.visualReview?'visual':run.roomRole,prefix};
+        roomOptions.meetingSession={pool:meetingSessions,roomId:run.roomId,topic:run.visualReview?'visual':run.roomRole,phase:run.phase,prefix};
         if(run.contextRefreshed) event(run.id,'主持会话较长，已根据会议记录和文件目录开启新会话');
       } else if(direct) {
         roomOptions.meetingSession={pool:meetingSessions,roomId:task?'task:'+task.id:'chat:'+w.id,
@@ -884,13 +884,20 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       void execute(run,controller);
     }
   }
-  function checkInputs(projectId,ids=[]) {
+  function checkInputs(projectId,ids=[],allowWorkspace=false) {
     if (!Array.isArray(ids) || ids.length>32) throw new InputError('附件选择无效');
-    return [...new Set(ids)].map(id=>{
+    const resolved=[...new Set(ids)].map(id=>{
+      if(allowWorkspace && typeof id==='string' && id.startsWith('workspace:')) {
+        const name=id.slice('workspace:'.length);
+        const project=row('projects',projectId);
+        try { return store.referenceWorkspace(project,name).id; }
+        catch { throw new InputError('无法引用工作区文件「'+name+'」，请检查文件是否存在或正在修改。'); }
+      }
       const a=row('artifacts',id);
       if(a.projectId!==projectId || a.deleted) throw new InputError('无法引用此项目外或已删除的文件');
       return id;
     });
+    return [...new Set(resolved)];
   }
   function verifyAvailability(data) {
     requireWritable(data);
@@ -922,7 +929,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     if(store.rows('runs').some(r=>(matches(r)||linked&&r.roomId===linked.id)&&(active.has(r.status)||r.status==='paused')) ||
       store.rows('approvals').some(a=>matches(a)&&a.status==='pending') || linked?.pendingCoordination)
       throw invalid('请先处理待审批事项或等待当前执行结束',409);
-    const title=t?.title || w.name+' · 历史对话';
+    const title=linked?.titleRevision ? linked.title : t?.title || w.name+' · 历史对话';
     const entries=store.rows('messages').filter(m=>matches(m)&&!m.withdrawn && m.delivery!=='withdrawn')
       .filter(m=>!linked || m.role!=='system' || !linked.entries.some(e=>e.text===m.content))
       .map(m=>({id:m.id,createdAt:m.createdAt,role:m.role==='assistant'?'worker':m.role,
@@ -947,11 +954,23 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     switch(data.action) {
       case 'image.annotate':
       case 'image.renameTag': return imageNotes.action(data);
+      case 'task.rename': {
+        const room=row('meetings',data.meetingId);
+        if(room.mode!=='collaboration') throw invalid('请选择可编辑的任务');
+        // Renaming never invalidates an in-flight assignment or an acceptance.
+        const version=room.titleRevision ?? 0;
+        if(data.titleRevision!==version) throw invalid('标题已在其他页面修改，请取消后重新编辑。',409);
+        const title=line(data.title,'任务标题',150);
+        if(/[\r\n]/.test(title)) throw invalid('任务标题不能换行');
+        patch('tasks',room.taskId,{title});
+        patch('meetings',room.id,{title,titleRevision:version+1});
+        return {id:room.id,title,titleRevision:version+1};
+      }
       case 'task.tree': return editTaskTree(row('projects',data.projectId),data,store,invalid);
       case 'task.importHistory': return importHistory(data);
       case 'task.members': return rooms.setMembers(data.meetingId,data.revision,data.memberIds,data.stopId);
       case 'task.reopen': return rooms.reopen(data.meetingId,data.revision);
-      case 'meeting.open': return rooms.open(data.projectId,line(data.text,'任务要求'),{inputIds:checkInputs(data.projectId,data.artifactIds),
+      case 'meeting.open': return rooms.open(data.projectId,line(data.text,'任务要求'),{inputIds:checkInputs(data.projectId,data.artifactIds,true),
         ...(data.memberIds!==undefined?{memberIds:data.memberIds}:{})});
       case 'meeting.resumeCoordination':
       case 'meeting.transfer':
@@ -967,7 +986,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         if(data.action==='meeting.transfer') m=rooms.transfer(current.id,data.revision,data.runId,data.workerId);
         else if(data.action==='meeting.reassess') m=rooms.reassess(current.id,data.revision);
         else if(data.action==='meeting.resumeCoordination') m=rooms.resumeCoordination(current.id,data.revision);
-        else m=rooms.say(current.id,line(data.text,'发言内容'),checkInputs(current.projectId,data.artifactIds));
+        else m=rooms.say(current.id,line(data.text,'发言内容'),checkInputs(current.projectId,data.artifactIds,true));
         if(m.parentId && !(data.action==='meeting.say' && m.entries.at(-1)?.informational)) patch('tasks',m.parentId,{status:m.assistance?'assisting':'running'});
         return m;
       }
@@ -1325,7 +1344,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       state.workers = state.workers.map(w=>({...w,dismissBlockedReason:dismissBlockedReason(w,staffing),
         ...(isApi(w.engine) ? {deepseek:deepseek.describe(w.id,ready,w.engine)} : {})}));
       state.projects=state.projects.map(p=>({...p,blockedReason:blockedReason(p,ready)}));
-      return {...state,...knowledge.state(),capabilities:{taskTree:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
+      return {...state,...knowledge.state(),capabilities:{taskTree:true,taskRename:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
         projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults(),
         providers:providerCatalog(deepSeekDefaults().baseUrl)};
     },

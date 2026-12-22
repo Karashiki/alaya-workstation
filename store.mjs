@@ -540,11 +540,26 @@ function openRecords(root, db) {
         rememberCreated(target);
       } finally { rmSync(temp,{force:true}); }
     }
+    return inputSnapshot(run,relative,{hash,size});
+  }
+
+  function referenceWorkspace(project,name) {
+    const {filename}=workspacePath(project.id,name,false);
+    const blob=saveBlob(filename,sharedWorkspace(project.id));
+    const existing=rows('artifacts').find(a=>a.projectId===project.id && a.shared && !a.deleted &&
+      a.name===name && a.hash===blob.hash);
+    if(existing) return existing;
+    const run=add('runs',{projectId:project.id,workerId:project.pmId,kind:'import',engine:'local',
+      shared:true,status:'completed',prompt:'引用 '+name,taskId:null});
+    return inputSnapshot(run,name,blob);
+  }
+
+  function inputSnapshot(run,relative,{hash,size}) {
     db.prepare('INSERT INTO snapshots(run,baseline,manifest) VALUES(?,?,?)')
       .run(run.id,'{}',JSON.stringify({[relative]:{hash,size}}));
     return add('artifacts',{
-      name:relative,kind:fileKind(name),projectId:run.projectId,workerId:run.workerId,
-      runId:run.id,taskId:null,shared:false,hash,size,change:'created',deleted:false,adopted:false
+      name:relative,kind:fileKind(relative),projectId:run.projectId,workerId:run.workerId,
+      runId:run.id,taskId:null,shared:!!run.shared,hash,size,change:'created',deleted:false,adopted:false
     });
   }
 
@@ -1183,6 +1198,6 @@ function openRecords(root, db) {
   return { rows, queuedRuns, get, add, patch, tx, clearConnection, writeDocument, revision: () => changes.get().n, collectionRevision, desktopRuns, recentEvents,
     projectDir, workerDir, sharedWorkspace, workspaceFiles,
     workspaceFolder, workspaceImages, checkedImageHash, openWorkspaceFile,
-    projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, publish, adopt, saveMinutes,
+    projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, referenceWorkspace, publish, adopt, saveMinutes,
     before, collect, rollbackRun, stage, file, preview, relative, restore, transfer };
 }

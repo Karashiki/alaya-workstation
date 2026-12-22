@@ -45,6 +45,7 @@ const attachments = (() => {
     for(const [id,items] of drafts) remove(id,items);
   }
   function add(form,files) {
+    if(roomOutbox.has(form.dataset.id)) return say('请等当前消息发送完成后再添加附件。');
     const {id}=form.dataset;
     const current=get(id), next=[...current];
     const worker=byId('workers',id);
@@ -77,14 +78,15 @@ const attachments = (() => {
   }
   // Upload individually so the JSON request limit applies to one file. Keep
   // each receipt on the draft if a later upload or the message itself fails.
-  async function upload(form,items,workerId) {
+  async function upload(form,items,workerId,onProgress) {
     const project=projectId;
     const ids=[];
     for(const [index,item] of items.entries()) {
       if(!item.artifactId) {
         const {file,requestId}=item;
         const status=form.querySelector('[role=status]');
-        if(status) status.textContent=`正在上传 ${index+1}/${items.length}…`;
+        if(onProgress) onProgress(`上传附件 ${index+1}/${items.length}…`);
+        else if(status) status.textContent=`正在上传 ${index+1}/${items.length}…`;
         try {
           const record=await requestAction('project.attach',{projectId:project,workerId,requestId,
             name:file.name,contentBase64:await fileBase64(file)});
@@ -102,7 +104,11 @@ const attachments = (() => {
     ev.target.value='';
   });
   document.addEventListener('paste',ev=>{
-    if(!isComposer(ev.target) || ev.target.disabled || !ev.clipboardData?.files.length) return;
+    if(!isComposer(ev.target) || ev.target.disabled || !ev.clipboardData) return;
+    if(!ev.clipboardData.files.length) {
+      if(ev.target.id==='room-text') pasteReference(ev);
+      return;
+    }
     ev.preventDefault();
     add(ev.target.form,ev.clipboardData.files);
   });

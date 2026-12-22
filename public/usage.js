@@ -26,9 +26,9 @@ async function showMeetingUsage(id) {
       const pct=base && g[metric]!=null ? 100*g[metric]/base : null;
       const bar=pct==null?'—':`<div class="usage-share"><span><i style="width:${pct}%"></i></span>${pct.toFixed(1)}%</div>`;
       return `<tr><th scope="row">${e(g.name)}</th><td><strong>${num(g[metric])}</strong></td><td>${bar}</td>
-        <td>${g.covered} / ${g.count}</td><td>${num(g.responses)}</td><td>${num(g.uncached)}</td><td>${num(g.output)}</td></tr>`;
+        <td>${g.covered} / ${g.count}</td><td>${num(g.responses)}</td><td>${num(g.cached)}</td><td>${num(g.uncached)}</td><td>${num(g.output)}</td><td>${num(g.reasoning)}</td></tr>`;
     }).join('');
-    return `<table aria-label="按${labels[key]}统计"><thead><tr><th>${labels[key]}</th><th>${net?'未缓存输入＋输出':'总 Token'}</th><th>占比</th><th>已计 / 执行</th><th>响应</th><th>未缓存输入</th><th>输出</th></tr></thead><tbody>${body}</tbody></table>`;
+    return `<table aria-label="按${labels[key]}统计"><thead><tr><th>${labels[key]}</th><th>${net?'未缓存输入＋输出':'总 Token'}</th><th>占比</th><th>已计 / 执行</th><th>响应</th><th>缓存输入</th><th>未缓存输入</th><th>输出</th><th>其中推理</th></tr></thead><tbody>${body}</tbody></table>`;
   }
   try {
     const response=await fetch('/api/meetings/'+encodeURIComponent(id)+'/usage',{signal:controller.signal});
@@ -51,7 +51,7 @@ async function showMeetingUsage(id) {
       </div></details>`:'';
     const rows=r.steps.map(s=>`<tr><th scope="row">${s.index} · ${e(s.worker)}</th>
       <td>${e(s.kind)}${s.fork?' · 分支':''}${s.attempt>1?' · 重试':''}</td><td>${e(s.status)}</td><td>${e(s.source || s.model)}</td>
-      <td>${num(s.responses)}</td><td>${num(s.input)}</td><td>${num(s.cached)}</td><td>${num(s.output)}</td>
+      <td>${num(s.responses)}</td><td>${num(s.input)}</td><td>${num(s.cached)}</td><td>${num(s.uncached)}</td><td>${num(s.output)}</td><td>${num(s.reasoning)}</td>
       <td><strong>${num(s.total)}</strong></td>${children.length?`<td>${num(s.childTotal)}</td>`:''}</tr>`).join('');
     const warn=r.warnings.length?`<details class="usage-warn"><summary>有 ${r.warnings.length} 条记录需要核对</summary>
       <ul>${r.warnings.map(w=>`<li>${e(w)}</li>`).join('')}</ul></details>`:'';
@@ -77,7 +77,7 @@ async function showMeetingUsage(id) {
         <ul>${r.summary.map(s=>`<li>${e(s)}</li>`).join('')}</ul></section>
       ${childDetails}
       <details><summary>逐步用量（${r.steps.length} 次执行）</summary><div class="usage-scroll" tabindex="0">
-        <table aria-label="逐步用量"><thead><tr><th>步骤 · 工位</th><th>环节</th><th>状态</th><th>用量来源</th><th>响应</th><th>输入</th><th>缓存输入</th><th>输出</th><th>总 Token</th>${children.length?'<th>其中子智能体</th>':''}</tr></thead><tbody>${rows}</tbody></table>
+        <table aria-label="逐步用量"><thead><tr><th>步骤 · 工位</th><th>环节</th><th>状态</th><th>用量来源</th><th>响应</th><th>输入</th><th>缓存输入</th><th>未缓存输入</th><th>输出</th><th>其中推理</th><th>总 Token</th>${children.length?'<th>其中子智能体</th>':''}</tr></thead><tbody>${rows}</tbody></table>
       </div></details>
       <p class="usage-note">${e(r.scope)}「—」表示缺少数据或不适用。</p>
       <p class="usage-note">统计区间　${e(r.start)} 至 ${e(r.end)}<br>生成时间　${e(r.created)}（上海时间）</p>`;

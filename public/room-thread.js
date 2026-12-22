@@ -73,10 +73,57 @@ const chatWindow=(()=>{
   return {pageSize,update,anchor,restore,measure,reconcile,observe};
 })();
 
+// The timeline may be showing an older page. Use the scheduler snapshot,
+// never the last speaker, to decide whether a person needs to act.
+function roomMonitor(m) {
+  const state=(tone,label,detail,action='',cta='',id=m.id)=>({tone,label,detail,action,cta,id});
+  if(m.status==='completed') return state('done','已验收','任务已结束。');
+  if(returnedToOwner(m)) return state('idle','已交回负责人','请在原任务中继续。');
+  const ids=executionMembers(m);
+  const runs=[...(m.activeRunIds||[]),m.adjustmentId].filter(Boolean).map(runFor).filter(r=>r && !r.superseded && !r.retriedBy);
+  const active=runs.filter(activeRun);
+  const waiting=active.find(r=>r.status==='waiting' || r.status==='waiting_approval');
+  if(waiting) return state('attention','等你审批',workerName(waiting.workerId)+' 需要你的许可才能继续。','rt-step','查看申请',waiting.id);
+  if(syncUI.readOnly()) return state('idle','本机只读','请在项目同步中查看使用权。','sync-open','项目同步',m.projectId);
+  if(syncUI.queueHeld() && (active.some(r=>r.status==='queued') || m.pendingCoordination))
+    return state('attention','队列暂停','请在项目同步中恢复任务队列。','sync-open','项目同步',m.projectId);
+  if(m.stoppingIds?.length) return state('busy','正在停止','正在收尾并核对文件，请稍候。');
+  if(m.needsCheck) return state('error','需要核查','请先核对执行记录和文件，再说明下一步。','rt-steps','查看记录');
+  if(m.adjustmentId) return state('busy','正在调整分工','正在处理你追加的要求。');
+  if(active.length) {
+    const running=active.filter(r=>r.status==='running');
+    if(!running.length) return state('busy','排队中','工位空闲后会自动开始。');
+    const first=running[0];
+    if(first.roomRole==='coordinator') return state('busy','协调中',workerName(first.workerId)+' 正在安排下一步。');
+    const who=workerName(first.workerId)+(running.length>1?' 等 '+running.length+' 人':'');
+    const reviewing=running.every(r=>r.kind==='room-review');
+    return state('busy',reviewing?'审阅中':'执行中',who+(reviewing?' 正在核对交付。':' 正在工作。')+(m.followUp?'已收到追加要求。':''));
+  }
+  if(m.status==='review') return state('attention','等你验收','本轮已交付，可确认验收或回复修改意见。','rt-delivery','查看交付');
+  if(ids?.length===0) {
+    if(!availableMembers(ids).length) return state('attention','已暂停','请先为项目添加一名员工。','worker-new','添加员工','');
+    return state('attention','已暂停','添加成员后，发送要求继续。','rt-members','添加成员');
+  }
+  if(m.status==='failed') {
+    const failed=runs.find(failedRun);
+    return state('error','执行中断','请查看原因，处理后重试或调整要求。',failed?'rt-step':'rt-steps','查看原因',failed?.id);
+  }
+  if(byId('projects',m.projectId)?.blockedReason && (!ids || ids.length>1))
+    return state('error','任务受阻','请检查项目经理设置。','project-settings','项目设置');
+  if(m.coordinationError) return state('error','协调中断','已有成果已保留，请重试协调。','rt-coordination','去重试');
+  if(m.status==='clarify') {
+    const findings=Object.values(m.reviews||{});
+    if(findings.some(r=>r.verdict==='missing')) return state('attention','等你补充资料','按审阅意见补齐缺项后发送。','rt-reply','去补充');
+    if(findings.some(r=>r.verdict==='blocked')) return state('attention','等待复测','环境恢复后，请回复并要求复测。','rt-reply','去回复');
+    return state('attention','等你回复','自动执行已暂停，发送下一步要求后继续。','rt-reply','去回复');
+  }
+  return state('busy','处理中',m.pendingCoordination?'正在交接本轮成果。':'正在安排下一步。');
+}
+
 const roomThread=(()=>{
   const {pageSize,update}=chatWindow;
   const labels={user:'你',coordinator:'PM',system:'系统'};
-  const verdicts={pass:'审阅通过',blocked:'环境受阻，待复测',revise:'要求返修'};
+  const verdicts={pass:'审阅通过',missing:'待补资料',blocked:'环境受阻，待复测',revise:'要求返修'};
   const speaker=entry=>labels[entry.role] || workerName(entry.workerId);
   let view;
   function reset() {
@@ -94,13 +141,14 @@ const roomThread=(()=>{
         <div class="room-transcript messages scroll" tabindex="0" aria-label="任务记录" data-worker="room.${e(m.id)}">
           <div class="rt-entries"></div><div class="rt-end"></div>
         </div>
+        <div class="rt-state" role="status" aria-live="polite" aria-atomic="true"></div>
         <div class="rt-input"></div>
       </section><aside class="room-sidebar"></aside></div>`;
     const stream=$('.room-transcript');
     view={id:m.id,project:m.projectId,stream,expanded:new Set(),records:new Map(),
       end:0,start:0,follow:true,top:$('.rt-top'),nav:$('.room-nav'),sidebar:$('.room-sidebar'),
       header:$('.room-session > header'),tools:$('.rt-navigation'),entries:$('.rt-entries'),
-      delivery:$('.rt-end'),composer:$('.rt-input')};
+      delivery:$('.rt-end'),state:$('.rt-state'),composer:$('.rt-input')};
     chatWindow.observe(view,measure,atBottom);
   }
   function atBottom() {
@@ -108,10 +156,54 @@ const roomThread=(()=>{
     return end===m.entries.length && stream.scrollHeight-stream.clientHeight-stream.scrollTop<32;
   }
   function header(m) {
+    const editable=data.capabilities?.taskRename && !syncUI.readOnly();
+    if(!editable) view.editing=null;
+    // Keep the same form node and selection through polling and PM updates.
+    if(view.editing) return view.editing;
+    const title=editable?`<button type="button" class="rt-title" data-action="rt-rename" title="重命名任务" aria-label="重命名任务，当前标题为${e(m.title)}">
+      <span>${e(m.title)}</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 16 16 4a2.83 2.83 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></svg></button>`:e(m.title);
     const usage=['review','completed'].includes(m.status)?button('room-usage','生成用量报告',m.id,'small usage-trigger','aria-haspopup="dialog"'):'';
     const progress=m.status!=='completed' && !returnedToOwner(m) && !byId('projects',projectId)?.blockedReason
       ?button('room-progress','查看进度',m.id,'small','title="查询当前执行记录，不调用模型，也不会发送草稿"'):'';
-    return `<h2>${e(m.title)}</h2><div class="actions room-tools">${progress}${usage}${taskTree.archiveButton(m)}${badge(executionMembers(m)?.length===0 && m.status!=='completed'?'paused':m.status)}</div>`;
+    return `<h2>${title}</h2><div class="actions room-tools">${progress}${usage}${taskTree.archiveButton(m)}</div>`;
+  }
+  function editTitle() {
+    const m=view.m;
+    view.editing=`<form class="rt-title-form" data-form="room-rename" data-id="${e(m.id)}" data-version="${m.titleRevision??0}">
+      <input name="title" aria-label="任务标题" autocomplete="off" required maxlength="150" value="${e(m.title)}">
+      <button type="submit" class="small primary">保存</button>
+      ${button('rt-cancel-rename','取消','','small quiet')}
+      <p class="form-error" role="alert"></p></form>`;
+    update(view.header,header(m));
+    const input=view.header.querySelector('input');
+    input.select();
+    input.addEventListener('keydown',event=>{
+      if(event.key==='Escape' && !event.isComposing) {
+        event.preventDefault();
+        cancelTitle();
+      }
+    });
+  }
+  function cancelTitle() {
+    if(view.header.querySelector('[type=submit]')?.disabled) return;
+    view.editing=null;
+    update(view.header,header(view.m));
+    view.header.querySelector('.rt-title')?.focus({preventScroll:true});
+  }
+  async function rename(el,title) {
+    if(!title) throw new Error('请填写任务标题');
+    const field=el.elements.title, cancel=el.querySelector('[data-action=rt-cancel-rename]');
+    field.readOnly=cancel.disabled=true;
+    try {
+      await post('task.rename',{meetingId:el.dataset.id,title,titleRevision:Number(el.dataset.version)});
+      if(view?.header.contains(el)) {
+        view.editing=null;
+        update(view.header,header(view.m));
+        view.header.querySelector('.rt-title')?.focus({preventScroll:true});
+      }
+    } finally {
+      field.readOnly=cancel.disabled=false;
+    }
   }
   function navigation() {
     const {start,end,m}=view;
@@ -124,7 +216,9 @@ const roomThread=(()=>{
       <div class="actions">${latest}${button('rt-search','查找记录','','small quiet','aria-haspopup="dialog"')}</div>`);
   }
   function finalBlock(m) {
-    if(view.end!==m.entries.length || !['review','completed'].includes(m.status)) return '';
+    if(view.end!==m.entries.length) return '';
+    if(view.outgoing) return outgoingBubble(view.outgoing);
+    if(!['review','completed'].includes(m.status)) return '';
     return `<section class="room-delivery"><div class="line"><h3>${m.status==='completed'?'已验收交付':'待验收交付'}</h3>
       <div class="actions">${roomLists.files(m,null,'final')}${m.status==='review'?button('room-accept','确认验收',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}</div></div></section>`;
   }
@@ -176,12 +270,23 @@ const roomThread=(()=>{
     update(view.delivery,finalBlock(m));
     if(changed) measure();
   }
+  function monitor(m,offline=false) {
+    if(view.outgoing && !offline) return update(view.state,'');
+    const s=offline?{tone:'error',label:'连接中断',detail:'任务状态暂未更新。',action:'refresh',cta:'重新连接'}:roomMonitor(m);
+    const action=s.action?button(s.action,s.cta,s.id,'small'):'';
+    update(view.state,'<div class="rt-signal '+s.tone+'"><strong>'+e(s.label)+'</strong><span>'+e(s.detail)+'</span>'+action+'</div>');
+  }
+  function offline() {
+    if(view) monitor(view.m,true);
+  }
   function render(m,heading) {
     const fresh=view?.id!==m.id || view?.project!==m.projectId;
     if(fresh) mount(m);
     const {stream}=view;
     const pin=fresh || atBottom();
-    const changed=view.m!==m || view.artifacts!==data.artifacts;
+    const outgoing=pendingRoomMessage(m);
+    const changed=view.m!==m || view.artifacts!==data.artifacts || outgoing!==view.outgoing;
+    view.outgoing=outgoing;
     const point=!pin && changed && chatWindow.anchor(view);
     view.m=m;
     view.artifacts=data.artifacts;
@@ -189,9 +294,12 @@ const roomThread=(()=>{
     update(view.nav,meetingList(),'.rows');
     update(view.header,header(m));
     update(view.sidebar,roomProgress(m),'.room-side-body');
+    monitor(m,loaded && !isOnline);
     update(view.composer,m.status==='completed'?'':roomComposer(m,true));
     const input=$('#room-text');
     if(input) {
+      // A new revision alone must not replace the textarea or disturb selection.
+      input.form.dataset.revision=String(m.revision);
       const draft=sessionStorage.getItem(input.dataset.draft)||'';
       if(input.value!==draft) input.value=draft;
     }
@@ -271,6 +379,31 @@ const roomThread=(()=>{
   function click(action,id) {
     if(!view || meetingId!==view.id || tab!=='meetings') return;
     switch(action) {
+      case 'rt-rename': return editTitle();
+      case 'rt-cancel-rename': return cancelTitle();
+      case 'rt-reply':
+        latest();
+        $('#room-text')?.focus();
+        break;
+      case 'rt-delivery':
+        latest();
+        view.delivery.scrollIntoView({block:'nearest'});
+        view.delivery.querySelector('button')?.focus({preventScroll:true});
+        break;
+      case 'rt-members':
+        view.sidebar.querySelector('[data-action=member-picker]')?.click();
+        break;
+      case 'rt-coordination':
+        view.composer.querySelector('[data-action=room-resume-coordination]')?.focus();
+        break;
+      case 'rt-step': {
+        const step=[...view.sidebar.querySelectorAll('[data-run]')].find(el=>el.dataset.run===id);
+        if(!step) return showSteps();
+        step.tabIndex=-1;
+        step.focus({preventScroll:true});
+        step.scrollIntoView({block:'center'});
+        break;
+      }
       case 'rt-toggle':toggle(id);break;
       case 'rt-older':page(Math.max(0,view.start-pageSize),view.start,true);break;
       case 'rt-newer':page(view.end,Math.min(view.end+pageSize,view.m.entries.length),false);break;
@@ -287,5 +420,5 @@ const roomThread=(()=>{
       case 'rt-jump':jump(id);break;
     }
   }
-  return {render,reset,click,latest};
+  return {render,reset,click,latest,offline,rename};
 })();

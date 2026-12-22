@@ -106,6 +106,32 @@ test('first and latest user requirements are intact, with no triple replay of th
   }
 });
 
+test('single worker continuation does not replay every full report before the latest request',()=>{
+  const room=meeting(user('目标'));
+  for(let i=0;i<15;i++) room.entries.push(work('报告'+i+'甲'.repeat(1800)),user('继续'));
+  const record=JSON.parse(recordOf(room,{worker:writer}));
+  assert.ok(record.dialogue.length<=3);
+  assert.equal(record.dialogue.at(-1).text,'报告14'+'甲'.repeat(1800));
+});
+
+test('current reports and version-specific supplements stay complete without replaying unrelated history',()=>{
+  const report='甲'.repeat(850)+'第三项：生命10/20，污染80% $demo'+'乙'.repeat(510);
+  const room=meeting(user('设计'),plan('制图'),work(report,'v2','other'));
+  assert.ok(asHost(room).includes(passiveText(report)));
+  room.entries.push(plan('补证'),{...work('同版补证'),inputIds:['v2']},
+    {...work('失效补证'),inputIds:['v2'],superseded:true},
+    ...Array.from({length:14},()=>plan('其他安排')),plan('审核'));
+  const prompt=workerPrompt(room,writer,'room-review','核对机制',['v2']);
+  assert.ok(prompt.includes(passiveText(report)));
+  assert.match(prompt,/同版补证/);
+  assert.doesNotMatch(prompt,/失效补证|图片须直接看附图|\$demo|other/);
+  assert.match(prompt,/不直接看图/);
+  room.reviews={writer:{verdict:'missing',blockedIds:['v2']}};
+  assert.ok(asHost(room).includes(passiveText(report)));
+  const textOnly=meeting(user('设计'),plan('写文案'),work(report),plan('审稿'));
+  assert.ok(recordOf(textOnly,{worker:writer}).includes(passiveText(report)));
+});
+
 test('native continuation includes recent decisions, every parallel report and older selected work',()=>{
   const room=meeting(user('目标'),plan('第一轮'),work('旧版依据','source'));
   for(let n=0;n<20;n++) room.entries.push(plan('计划'+n),work('冗长背景'.repeat(1200),'old'+n));

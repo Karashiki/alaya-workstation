@@ -438,7 +438,7 @@ const peopleUI = (() => {
       case 'worker-dismiss': {
         const successorId=value('successorId');
         await send('worker.dismiss',{workerId:id,successorId},successorId?'项目经理已交接，原员工已离职':'员工已离职',()=>{
-          drafts.delete(id);refs.delete(id);chooseWorker(successorId || workers()[0]?.id || '');close();
+          drafts.delete(id);saveRefs(id,[]);chooseWorker(successorId || workers()[0]?.id || '');close();
         });
         break;
       }
