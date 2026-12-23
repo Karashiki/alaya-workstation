@@ -283,7 +283,8 @@ function openRecords(root, db) {
     return recentEventsQuery.all().reverse().map(row=>JSON.parse(row.data));
   }
 
-  function desktopRun({prompt,hostRetryNote,...run}) {
+  function desktopRun({prompt,hostRetryNote,sentImageHashes,...run}) {
+    if(run.failureKind==='timeout' && run.progressCount===undefined) run.progressCount=progressFiles(run).length;
     // Only a taskless conversation may need a fallback queue title. Meeting
     // prompts can contain the entire transcript, repeated for every turn.
     if (!run.roomId && !run.meetingId && !run.taskId && !run.displayPrompt && typeof prompt==='string') {
@@ -303,7 +304,13 @@ function openRecords(root, db) {
       }
       runView=records;
     }
-    return structuredClone([...runView.values()]);
+    const result=structuredClone([...runView.values()]);
+    const retries=new Map(result.filter(r=>r.retriedBy).map(r=>[r.retriedBy,r]));
+    for(const r of result) {
+      const prev=retries.get(r.id);
+      if(prev && prev.projectId===r.projectId && prev.workerId===r.workerId) r.retryOf=prev.id;
+    }
+    return result;
   }
 
   // A single action can include several employees and a request receipt.
@@ -1107,6 +1114,55 @@ function openRecords(root, db) {
     }
     return preview(id, path.posix.join(path.posix.dirname(record.name), reference));
   }
+  const partialQuery=db.prepare('SELECT manifest FROM interrupted_snapshots WHERE run=?');
+  function progressFiles(run) {
+    if(run.failureKind!=='timeout' || run.recoveryError || run.unconfirmed) return [];
+    const partial=partialQuery.get(identifier(run.id));
+    if(!partial) return [];
+    const before=JSON.parse(snapshotQuery.get(run.id).baseline);
+    const files=[];
+    for(const [name,item] of Object.entries(JSON.parse(partial.manifest))) {
+      if(!allowedName(name) || item.hash===before[name]?.hash ||
+        name.split('/').some(part=>archiveExcluded.has(part.toLowerCase()) || excluded.has(part.toLowerCase()) ||
+          credentialName.test(part) || part.startsWith('.'))) continue;
+      files.push({name,path:blobPath(item.hash),hash:item.hash,size:item.size});
+    }
+    return files;
+  }
+
+  // Also follows pre-upgrade retry chains. A second interruption must not
+  // strand the original artist's work. Never cross assignments or employees.
+  function stageProgress(run) {
+    const prior=new Map([...runViewForRetries()].filter(r=>r.retriedBy && r.workerId===run.workerId &&
+      r.projectId===run.projectId && r.taskId===run.taskId && r.roomId===run.roomId &&
+      r.kind===run.kind && !!r.shared===!!run.shared).map(r=>[r.retriedBy,r]));
+    const files=new Map(),visited=new Set();
+    for(let prev=prior.get(run.id);prev && !visited.has(prev.id);prev=prior.get(prev.id)) {
+      visited.add(prev.id);
+      for(const file of progressFiles(prev)) if(!files.has(file.name)) files.set(file.name,file);
+    }
+    if(!files.size) return;
+    const directory=runDir(run),folder='.inputs/progress-'+identifier(run.id);
+    const buffer=scanBuffer();
+    for(const {name,path:source,hash,size} of files.values()) {
+      verifyBlob(source,lstatSync(source,{bigint:true}),hash,size,buffer);
+      writeSnapshot(source,directory,folder+'/'+name);
+    }
+    return {folder,count:files.size,names:[...files.keys()].slice(0,100)};
+  }
+
+  function runViewForRetries() {
+    if(!runView) desktopRuns();
+    return runView.values();
+  }
+
+  const seenQuery=db.prepare(`SELECT json_extract(data,'$.sentImageHashes') hashes FROM records
+    WHERE collection='runs' AND json_extract(data,'$.codexThreadId')=? AND json_extract(data,'$.workerId')=?
+    AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.status')='completed'`);
+  function seenImages(run,threadId) {
+    return new Set(threadId?seenQuery.all(threadId,run.workerId,run.projectId).flatMap(r=>JSON.parse(r.hashes || '[]')):[]);
+  }
+
   function stage(worker, ids, shared=false) {
     const directory = runDir({projectId:worker.projectId,workerId:worker.id,shared});
     return [...new Set(ids)].map(id => {
@@ -1199,5 +1255,5 @@ function openRecords(root, db) {
     projectDir, workerDir, sharedWorkspace, workspaceFiles,
     workspaceFolder, workspaceImages, checkedImageHash, openWorkspaceFile,
     projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, referenceWorkspace, publish, adopt, saveMinutes,
-    before, collect, rollbackRun, stage, file, preview, relative, restore, transfer };
+    before, collect, rollbackRun, progressFiles, stageProgress, seenImages, stage, file, preview, relative, restore, transfer };
 }

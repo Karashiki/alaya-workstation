@@ -24,7 +24,7 @@ const ignored = new Set([
 const unityLocal = new Set(['library','temp','logs','obj','usersettings']);
 const localPolicy = ['terminalSandbox','allowedCommands','executionMode','toolProfile','cliWorkspace'];
 const localFields = new Set([
-  'workspace','baseDir','pmError','cwd','rollout','forkFrom','threadId','geminiThreadId',
+  'workspace','baseDir','pmError','cwd','rollout','forkFrom','threadId','geminiThreadId','codexThreadId','sentImageHashes',
   'artistThreadId','plannerThreadId','assessmentThread','hostPromptChars','sessionId',
   'deepseek','deepseekConfig','apiKey','secret','accessToken','refreshToken','password','token',...localPolicy
 ]);

@@ -76,6 +76,7 @@ test('Codex resumes an isolated thread, forwards approval and imports native ima
   assert.equal(result.text, '已完成')
   assert.equal(result.threadId, 'existing-thread')
   assert.equal(result.imagePaths.length, 1)
+  assert.equal(result.generatedHashes[0],(await import('node:crypto')).createHash('sha256').update(png,'base64').digest('hex'))
   assert.equal(await readFile(result.imagePaths[0], 'base64'), png)
 })
 
@@ -147,7 +148,7 @@ async function toolCli(t, preflightError = null) {
       if(method==='command/exec') send(error?{id,error}:{id,result:{exitCode:0,stdout:'',stderr:''}})
       if(method==='thread/start') send({id,result:{thread:{id:threadId}}})
       if(method==='turn/start') {
-        const {items,text}=JSON.parse(params.input[0].text)
+        const {items,text}=JSON.parse(params.input[0].text.split('\\n')[0])
         send({id,result:{turn:{id:turnId}}})
         for(const item of items) notify('item/completed',{item})
         notify('item/completed',{item:{type:'agentMessage',id:'final',phase:'final_answer',text}})
@@ -156,10 +157,22 @@ async function toolCli(t, preflightError = null) {
     }
   `)
   const events=[]
-  const run=(items,text='已完成',meetingSession)=>runAgent({engine:'codex',cwd,unattended:true,meetingSession,
+  const run=(items,text='已完成',meetingSession,art=false)=>runAgent({engine:'codex',cwd,unattended:true,meetingSession,art,
     prompt:JSON.stringify({items,text}),signal:AbortSignal.timeout(10000),onEvent:event=>events.push(event)})
   return {cwd,events,run}
 }
+
+test('美术分批提醒只发送一次，超时接续允许直接复用已落盘图片',async t=>{
+  const {run,events,cwd}=await toolCli(t);
+  const session={roomId:'art-room',topic:'worker',batchMinutes:30,progress:true};
+  const items=Array.from({length:9},(_,i)=>({id:String(i),type:'imageGeneration',status:'completed',result:png}));
+  const first=await run(items,'首批完成',session,true);
+  assert.equal(first.generatedHashes.length,1);
+  assert.equal(events.filter(e=>e.includes('已提醒画师')).length,1);
+  const second=await run([],'已复用',session,true);
+  assert.equal(second.imagePaths,undefined);
+  assert.equal((await readFile(path.join(cwd,'methods.txt'),'utf8')).split('\n').filter(m=>m==='turn/steer').length,1);
+});
 
 test('Windows 沙箱预检失败时，在建会话和提交模型请求前停止', {skip:process.platform!=='win32'}, async t=>{
   const {cwd,run}=await toolCli(t,{code:-32603,message:provisioningError})

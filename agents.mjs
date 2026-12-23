@@ -324,16 +324,21 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   let submitted, rollout
   const directory = await realpath(cwd)
   const attachments = []
-  for (const file of inputImages) {
-    if (!path.isAbsolute(file)) throw new Error('图像输入需要工位内的绝对路径。')
-    const staged = await existingImage(file, [path.join(directory, '.inputs')])
-    attachments.push({ type: 'localImage', path: staged, detail: 'high' })
+  async function attach(files) {
+    attachments.length = 0
+    for (const file of files) {
+      if (!path.isAbsolute(file)) throw new Error('图像输入需要工位内的绝对路径。')
+      const staged = await existingImage(file, [path.join(directory, '.inputs')])
+      attachments.push({ type: 'localImage', path: staged, detail: 'high' })
+    }
   }
+  await attach(inputImages)
   const imageFile = path.join(directory, 'art-' + randomUUID() + '.png')
   const messages = new Map()
   const completed = Promise.withResolvers()
   completed.promise.catch(() => {})
-  let imageItem
+  let imageItem, batchTimer, generatedCount=0
+  const generatedHashes=new Set()
   let activeTurn
   let acquiredId
   let streamedItem
@@ -357,7 +362,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   let terminalSeen = false
   const turnReady = Promise.withResolvers()
   // A steer is scoped to this turn. Do not cancel the entire job and lose files.
-  async function remind(turnId,reason,text) {
+  async function remind(turnId,reason,text,batch=false) {
     if (warned.has(reason) || signal.aborted || terminalSeen) return
     warned.add(reason)
     let delivered=false
@@ -365,7 +370,11 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       const reply=await client.request('turn/steer',{threadId,expectedTurnId:turnId,input:[{type:'text',text}]},5000)
       delivered=reply.turnId===turnId
     } catch { /* The turn may have just ended. Never retry the model request. */ }
-    await onEvent(reason+(delivered?'，已通知员工核对范围并停止重复排障':'，未确认止损提示送达'))
+    await onEvent(reason+(delivered?(batch?'，已提醒画师保存并交付当前批次':'，已通知员工核对范围并停止重复排障'):'，未确认止损提示送达'))
+  }
+  function finishBatch(id,reason) {
+    clearTimeout(batchTimer)
+    return remind(id,reason,'请立即收尾本批次。停止发起新的图片生成，保存并检查已有成套文件，汇报完成项、未完成项及续作位置，交由主持人派发下一批。',true)
   }
   let nativeBuild = canBuild && warm?.nativeBuild !== false
   const buildCalls = new Set()
@@ -477,7 +486,14 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
           }
         }
         if (item.type === 'agentMessage' && item.text) messages.set(item.id, { text: item.text, phase: item.phase })
-        if (item.type === 'imageGeneration' && !item.failure) imageItem = item
+        if (item.type === 'imageGeneration' && !item.failure) {
+          imageItem = item
+          if(typeof item.result==='string' && item.result.length) {
+            const raw=item.result.replace(/^data:image\/(?:png|jpeg|webp);base64,/i,'')
+            generatedHashes.add(createHash('sha256').update(raw,'base64').digest('hex'))
+          }
+          if(art && meetingSession?.batchMinutes && ++generatedCount===8) await finishBatch(expected,'本批已生成 8 张图')
+        }
       }
       if (method === 'turn/completed') {
         timing.turnMs = elapsed(submitted)
@@ -568,6 +584,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     acquiredId = threadId
     await onEvent(codexSandboxStatus(sandbox, sandboxType))
     if (lostHistory && recoveryPrompt) prompt = await rebuildPrompt(recoveryPrompt, signal)
+    if (lostHistory && meetingSession?.freshImages) await attach(meetingSession.freshImages())
     prefixHash = prefix && prompt.startsWith(prefix) ? createHash('sha256').update(prefix).digest('hex') : null
     await onThread(threadId)
     signal.throwIfAborted()
@@ -580,7 +597,9 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       }
       await onEvent((direct ? '已沿用当前对话的工位连接' : '已沿用本会议的工位连接') + (unchanged ? '及未变的岗位资料' : ''))
     }
-    const instruction = art ? '$imagegen\n' + prompt + '\n请使用内置图像生成功能生成一张成品图，将得到的 PNG 保存或复制到本轮工位文件：' + imageFile + '。如果工具直接返回原图但无法复制，工作站也可以接收图像生成事件中的图片。' : prompt
+    const resumeArt=art && meetingSession?.progress
+    const instruction = resumeArt ? prompt+'\n优先核对并交付已有成果，仅缺图时生成。' :
+      art ? '$imagegen\n' + prompt + '\n请使用内置图像生成功能生成一张成品图，将得到的 PNG 保存或复制到本轮工位文件：' + imageFile + '。如果工具直接返回原图但无法复制，工作站也可以接收图像生成事件中的图片。' : prompt
     await onEvent(art ? '已派给 Codex 美术工位' : 'Codex 工位已开始工作')
     signal.throwIfAborted()
     const turn = { threadId, ...modelOptions, input: [{ type: 'text', text: instruction }, ...attachments] }
@@ -592,6 +611,11 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     const started = await client.request('turn/start', turn)
     activeTurn = started.turn.id
     turnReady.resolve(activeTurn)
+    if(art && meetingSession?.batchMinutes) {
+      batchTimer=setTimeout(()=>finishBatch(activeTurn,'本批接近执行时限').catch(()=>{}),
+        Math.max(1,meetingSession.batchMinutes*48_000-elapsed(start)))
+      batchTimer.unref()
+    }
     onSteer?.(async text => {
       const accepted = await client.request('turn/steer', {
         threadId, expectedTurnId:activeTurn, input:[{type:'text',text}]
@@ -607,8 +631,10 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     const text = (finals.length ? finals : entries).map(entry => entry.text).join('\n\n') || [...accumulated.values()].join('\n\n')
     if (onDelta && !streamedItem && text) await onDelta(text)
     const result = { text, threadId }
+    if(generatedHashes.size) result.generatedHashes=[...generatedHashes]
     if (typeof unityBuild === 'function' && sandboxType === 'readOnly') result.unityBuildBlocked = true
-    if (art) result.imagePaths = [await collectImage(imageItem, directory, imageFile)]
+    // Reused images copied to the workspace are validated by store.collect.
+    if (art && (!resumeArt || imageItem)) result.imagePaths = [await collectImage(imageItem, directory, imageFile)]
     return result
   }
   try {
@@ -625,6 +651,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   } finally {
     submitting = false
     turnReady.resolve(null)
+    clearTimeout(batchTimer)
     signal.removeEventListener('abort', cancel)
     onSteer?.(null)
     onHealthProbe?.(null)

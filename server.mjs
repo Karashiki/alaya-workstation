@@ -285,6 +285,17 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
           throw new InputError('工作区文件或目录不可用',404);
         }
       }
+      const progress=/^\/api\/projects\/([\w-]+)\/progress\/([\w-]+)\.zip$/.exec(path);
+      if(progress) {
+        const run=store.get('runs',progress[2]);
+        if(!run || run.projectId!==progress[1]) throw new InputError('找不到该项目的执行记录',404);
+        const files=store.progressFiles(run);
+        if(!files.length) throw new InputError('这次超时没有可下载的阶段文件',404);
+        res.setHeader('Content-Disposition',disposition('attachment','阶段成果-'+run.id+'.zip'));
+        res.setHeader('Content-Type','application/zip');
+        if(req.method==='HEAD') return res.end();
+        return await streamZip(res,files);
+      }
       const workspace=/^\/api\/projects\/([\w-]+)\/workspace\.zip$/.exec(path);
       if(workspace) return await studio.downloadWorkspace(workspace[1],(project,files)=>{
         res.setHeader('Content-Disposition',disposition('attachment',project.name+'-Workspace.zip'));

@@ -353,13 +353,25 @@ function runActivity(run) {
   const idle=run.idleSince?'暂未收到新活动，仍在等待':'';
   return `<small class="run-activity${idle?' idle':''}">${idle?'<strong>'+idle+'</strong>':''}${stamp?'最近活动 '+e(stamp)+' · ':''}上限 ${e(run.timeoutMinutes)} 分钟</small>`;
 }
+function progressLinks(run) {
+  const links=[],seen=new Set();
+  for(let r=run;r && !seen.has(r.id);r=byId('runs',r.retryOf)) {
+    seen.add(r.id);
+    if(r.progressCount) links.push(`<a class="link-button small" download href="/api/projects/${e(r.projectId)}/progress/${e(r.id)}.zip">下载阶段成果 · ${e(timeOf(r.createdAt))} · ${e(r.progressCount)} 个文件</a>`);
+    if(!r.retryOf) break;
+  }
+  return links.length?'<div class="actions">'+links.join('')+'</div>':'';
+}
 function runTimingDetails(run) {
   const t=run.timings;
-  if(!t || !Number.isFinite(t.totalMs)) return '';
+  const files=progressLinks(run);
+  if(!t || !Number.isFinite(t.totalMs)) return files;
   const duration=ms=>ms<1000?ms+' 毫秒':(ms/1000).toFixed(2)+' 秒';
   const line=(label,ms)=>Number.isFinite(ms)?label+' '+duration(ms):'';
   const parts=values=>values.filter(Boolean).join(' · ');
   const rows=[parts([line('排队',t.queueMs),line('准备附件',t.inputsMs),line('开工快照',t.beforeMs)])];
+  if(run.previousSessionMB) rows.push('历史约 '+run.previousSessionMB+' MB，已切换新会话接续工作');
+  if(run.referenceStats) rows.push('参考图随附 '+run.referenceStats.attached+' 张，按路径复用或按需查看 '+run.referenceStats.skipped+' 张');
   if(t.snapshot?.files) rows.push('检查 '+t.snapshot.files+' 个文件，新增快照对象 '+t.snapshot.written+' 个');
   for(const [i,c] of (t.turns || []).entries()) {
     rows.push(parts([t.turns.length>1?'第 '+(i+1)+' 轮':'',c.warm?'复用连接':'新建连接',line('CLI 就绪',c.readyMs)]));
@@ -371,7 +383,7 @@ function runTimingDetails(run) {
     rows.push(parts([line('模型回合',c.turnMs),c.toolCount?line('工具累计（'+c.toolCount+' 次）',c.toolMs):'',c.promptChars?'发送 '+c.promptChars+' 字符':'']));
   }
   rows.push(parts([line('交付快照',t.collectMs),line('回滚',t.rollbackMs)]));
-  return '<details class="run-timings" data-key="time-'+e(run.id)+'"><summary>分段耗时 · 执行 '+duration(t.totalMs)+'</summary>'+
+  return files+'<details class="run-timings" data-key="time-'+e(run.id)+'"><summary>分段耗时 · 执行 '+duration(t.totalMs)+'</summary>'+
     rows.filter(Boolean).map(text=>'<small>'+e(text)+'</small>').join('')+
     (t.turns?.length?'<small>首次响应从提交回合起算。模型回合包含工具等待，并行工具耗时可能重叠。</small>':'')+'</details>';
 }

@@ -66,6 +66,11 @@ export function createMeetingSessions({limit = 4, idleMs = 15 * 60_000} = {}) {
       return true
     },
     releaseRoom,
+    releaseThread(id) {
+      const entry=idle.get(id)
+      if(entry) return retire(entry)
+      return stopping.get(id)
+    },
     releaseWorker(workerId) {
       for (const entry of idle.values()) if (entry.workerId === workerId) retire(entry)
     },

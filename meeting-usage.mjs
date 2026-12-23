@@ -70,7 +70,7 @@ function prepare({room,project,workers,runs,now},warnings) {
         if(engine==='gemini') run.responseCountUnknown=true;
       } else if(engine!=='gemini') run.warnings.push('此工位未提供可用的模型用量，未计入合计');
     }
-    const thread=r.adjustment?r.assessmentThread:(engine==='gemini' && r.geminiThreadId) || room.threads?.[key];
+    const thread=r.adjustment?r.assessmentThread:(engine==='gemini' ? r.geminiThreadId : r.codexThreadId) || room.threads?.[key];
     return {run,workspace,start,end,thread,prompt:r.prompt,turns:[],records};
   });
 }

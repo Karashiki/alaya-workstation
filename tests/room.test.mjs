@@ -1,7 +1,8 @@
 import {team,lead} from './team.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { historyPolicy, referencePlan } from '../codex-history.mjs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +14,74 @@ const decision=(action,summary,assignments=[],artifactIds=[])=>({
 });
 const assign=(worker,kind,instruction,...artifactIds)=>({workerId:worker.id,kind,instruction,artifactIds});
 const reply=value=>({text:JSON.stringify(value)});
+
+test('历史体积阈值与附图预算，重复图只附一次',()=>{
+  assert.equal(historyPolicy(99_999_999).warn,false);
+  assert.equal(historyPolicy(100_000_000).warn,true);
+  assert.equal(historyPolicy(199_999_999).rotate,false);
+  assert.equal(historyPolicy(200_000_000).rotate,true);
+  assert.equal(historyPolicy(300_000_000).large,true);
+  const records=new Map(Array.from({length:10},(_,i)=>[i,{hash:i===9?'1':String(i),id:String(i),size:2_000_000}]));
+  const plan=referencePlan(records.keys(),records,new Set(['0']));
+  assert.deepEqual(plan.files,[1,2,3,4,5,6]);
+  assert.equal(plan.skipped,4);
+  assert.match(plan.note,/按需查看/);
+});
+
+test('画师原会话跨轮去重，超时重启后跳过超大历史，接续已完成批次并重新附图',async t=>{
+  const home=await mkdtemp(join(tmpdir(),'alaya-history-')),old=process.env.CODEX_HOME;
+  process.env.CODEX_HOME=home;
+  t.after(async()=>{
+    if(old===undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME=old;
+    await rm(home,{recursive:true,force:true});
+  });
+  const dir=join(home,'sessions','2026','12','22');
+  await mkdir(dir,{recursive:true});
+  const file=join(dir,'rollout-2026-12-22T10-00-00-artist-test.jsonl');
+  await writeFile(file,'');
+  let n=0,ref;
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    if(kind==='coordinate') {
+      if(n===3) return reply(decision('deliver','图集完成',[],[ctx.file('后续.png').id]));
+      return reply(decision('dispatch','按批次完成',[assign(ctx.staff()[1],'art',n?'继续第二套动作':'先完成第一套动作',ref.id)]));
+    }
+    n++;
+    if(n===1) {
+      assert.equal(args.inputImages.length,1);
+      await writeFile(join(args.cwd,'首套.png'),png);
+      return {text:'首套完成，后续沿用蓝色服装',threadId:'artist-test'};
+    }
+    if(n===2) {
+      assert.equal(args.threadId,'artist-test');
+      assert.equal(args.inputImages.length,0);
+      assert.match(args.prompt,/参考图按内容去重/);
+      await writeFile(join(args.cwd,'后续.png'),png);
+      await writeFile(join(args.cwd,'后续.json'),'{}');
+      await truncate(file,301_000_000);
+      throw Object.assign(new Error('本次执行已达到 30 分钟上限。'),{code:'timeout'});
+    }
+    assert.equal(args.threadId,null);
+    assert.equal(args.inputImages.length,1);
+    assert.match(args.prompt,/蓝色服装/);
+    assert.match(args.prompt,/继续第二套动作/);
+    const folder=args.prompt.match(/\.inputs\/progress-[\w-]+/)[0];
+    assert.deepEqual(await readFile(join(args.cwd,folder,'后续.png')),png);
+    assert.equal(await readFile(join(args.cwd,folder,'后续.json'),'utf8'),'{}');
+    await writeFile(join(args.cwd,'后续.png'),png);
+    return {text:'已核对并复用前次成果',threadId:'artist-fresh'};
+  });
+  ref=app.act('project.attach',{projectId:app.projectId,name:'参考.png',contentBase64:png.toString('base64')});
+  app.start('制作两个批次',[ref.id]);
+  await app.until('failed');
+  const failed=app.rows('runs').find(r=>r.status==='failed');
+  assert.equal(failed.progressCount,2);
+  await app.restart();
+  app.act('run.retry',{runId:failed.id});
+  await app.until('review');
+  assert.equal(n,3);
+  assert.ok(app.rows('runs').some(r=>r.previousSessionMB===301 && r.codexThreadId==='artist-fresh'));
+});
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=','base64');
 
 async function fixture(t,scenario,{deepseek=false,availability=()=>({codex:true,deepseek,model:'test'})}={}) {

@@ -62,9 +62,42 @@ async function fixture(t,agent) {
   const hire=(p,engine=job.engine)=>act('worker.create',{projectId:p.id,...job,engine});
   const state=async()=> (await fetch(base+'/api/state',{headers:{connection:'close'}})).json();
   const workspaceZip=id=>fetch(base+'/api/projects/'+id+'/workspace.zip',{headers:{connection:'close'}});
-  return {root,dataDir,projectsRoot,external,calls,opened,restart,act,project,hire,state,finish,workspaceZip,
+  return {root,dataDir,projectsRoot,external,calls,opened,restart,act,project,hire,state,finish,workspaceZip,get base(){return base;},
     get store(){return app.store;},get studio(){return app.studio;}};
 }
+
+test('超时阶段下载仅包含本次修改，不泄露附件或凭据，重试不覆盖新版本',async t=>{
+  let calls=0;
+  const app=await fixture(t,async({cwd,prompt})=>{
+    if(++calls===1) {
+      writeFileSync(join(cwd,'stage.txt'),'saved-progress');
+      writeFileSync(join(cwd,'.env'),'excluded-secret');
+      throw Object.assign(new Error('执行超时'),{code:'timeout'});
+    }
+    const folder=prompt.match(/\.inputs\/progress-[\w-]+/)[0];
+    assert.equal(read(join(cwd,folder,'stage.txt')),'saved-progress');
+    assert.equal(read(join(cwd,'stage.txt')),'newer-version');
+    return {text:'核对完成'};
+  });
+  const p=await app.project(),other=await app.project(),worker=await app.hire(p);
+  const cwd=join(worker.workspace,'Workspace');
+  writeFileSync(join(cwd,'stage.txt'),'original');
+  const run=await app.act('chat.send',{workerId:worker.id,text:'保存进度',mode:'new'});
+  assert.equal((await app.finish(run.id,'failed')).progressCount,1);
+  assert.equal(read(join(cwd,'stage.txt')),'original');
+  const url=id=>app.base+'/api/projects/'+id+'/progress/'+run.id+'.zip';
+  assert.equal((await fetch(url(other.id))).status,404);
+  const res=await fetch(url(p.id));
+  assert.equal(res.status,200);
+  const bytes=Buffer.from(await res.arrayBuffer());
+  assert.ok(bytes.includes('saved-progress'));
+  assert.ok(!bytes.includes('excluded-secret'));
+  writeFileSync(join(cwd,'stage.txt'),'newer-version');
+  await app.restart();
+  const next=await app.act('run.retry',{runId:run.id});
+  await app.finish(next.id);
+  assert.equal(calls,2);
+});
 
 function checkProject(project,base) {
   assert.equal(project.workspace,join(base,project.id));
