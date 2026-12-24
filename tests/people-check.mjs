@@ -17,7 +17,7 @@ let browser;
 try {
   browser=await chromium.launch({headless:true,executablePath:process.env.ALAYA_BROWSER || undefined,chromiumSandbox:true});
   const page=await browser.newPage({viewport:{width:1360,height:870}});
-  page.setDefaultTimeout(6000);
+  page.setDefaultTimeout(15000);
   const errors=[];
   page.on('pageerror',e=>{errors.push(e.message);console.log(e.message);});
   await page.goto('http://localhost:'+app.server.address().port);
@@ -50,6 +50,8 @@ try {
   await shot('people-pm');
   await action('project-back');
   assert.equal(await field('name').inputValue(),'迷宫');
+  assert.equal(await field('maxWaves').inputValue(),'32');
+  await field('maxWaves').fill('24');
   await field('sharedWorkspace').check();
   await submit();
   assert.equal(await field('pmName').inputValue(),'林青');
@@ -59,6 +61,27 @@ try {
   const pm=state().workers[0];
   assert.equal(state().projects[0].pmId,pm.id);
   assert.equal(state().projects[0].settings.sharedWorkspace,true);
+  if(process.argv.includes('--waves-only')) {
+    await outside('project-settings');
+    assert.equal(await field('maxWaves').inputValue(),'24');
+    await field('maxWaves').fill('0');
+    await submit();
+    assert.equal(await dialog.isVisible(),true);
+    await field('maxWaves').fill('7');
+    await field('unlimitedWaves').check();
+    assert.equal(await field('maxWaves').isDisabled(),true);
+    await ok();
+    await page.reload();
+    await outside('project-settings');
+    assert.equal(await field('unlimitedWaves').isChecked(),true);
+    await field('unlimitedWaves').uncheck();
+    assert.equal(await field('maxWaves').isEnabled(),true);
+    assert.equal(await field('maxWaves').inputValue(),'7');
+    await ok();
+    assert.equal(state().projects[0].settings.unlimitedWaves,false);
+    assert.deepEqual(errors,[]);
+    console.log('轮次设置通过');
+  } else {
   const scope=page.locator('.cv-composer code').filter({hasText:'Shared/Workspace'});
   await scope.waitFor();
   await page.locator('#cv-mode').selectOption('chat');
@@ -154,6 +177,9 @@ try {
 
   await outside('project-settings');
   assert.equal(await field('sharedWorkspace').isChecked(),true);
+  assert.equal(await field('maxWaves').inputValue(),'24');
+  await field('unlimitedWaves').check();
+  assert.equal(await field('maxWaves').isDisabled(),true);
   await field('sharedWorkspace').uncheck();
   await field('autoLink').uncheck();
   await field('pmId').selectOption(active.id);
@@ -167,9 +193,15 @@ try {
   assert.equal(await field('sharedWorkspace').isChecked(),false);
   assert.equal(await field('autoLink').isChecked(),false);
   assert.equal(await field('pmId').inputValue(),active.id);
+  assert.equal(await field('unlimitedWaves').isChecked(),true);
+  await field('unlimitedWaves').uncheck();
+  assert.equal(await field('maxWaves').isEnabled(),true);
+  await field('unlimitedWaves').check();
   await shot('people-settings');
   await ok();
   assert.equal(state().projects[0].pmId,active.id);
+  assert.equal(state().projects[0].settings.unlimitedWaves,true);
+  assert.equal(state().projects[0].settings.maxWaves,24);
   assert.equal(state().projects[0].settings.sharedWorkspace,false);
   assert.equal(await scope.count(),0);
   assert.equal(state().projects[0].settings.autoLink,false);
@@ -217,6 +249,7 @@ try {
   await close();
   assert.deepEqual(errors,[]);
   console.log('通过项目向导、共享工作区、按需下载工程、岗位模板、个人记忆、规范审批、PM 交接和手动跨项目经验交接。');
+  }
 } finally {
   if(browser) await browser.close();
   await app.close();

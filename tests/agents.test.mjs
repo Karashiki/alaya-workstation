@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -148,7 +148,7 @@ async function toolCli(t, preflightError = null) {
       if(method==='command/exec') send(error?{id,error}:{id,result:{exitCode:0,stdout:'',stderr:''}})
       if(method==='thread/start') send({id,result:{thread:{id:threadId}}})
       if(method==='turn/start') {
-        const {items,text}=JSON.parse(params.input[0].text.split('\\n')[0])
+        const {items,text}=JSON.parse(params.input[0].text.split('\\n').find(line=>line.startsWith('{')))
         send({id,result:{turn:{id:turnId}}})
         for(const item of items) notify('item/completed',{item})
         notify('item/completed',{item:{type:'agentMessage',id:'final',phase:'final_answer',text}})
@@ -157,10 +157,23 @@ async function toolCli(t, preflightError = null) {
     }
   `)
   const events=[]
-  const run=(items,text='已完成',meetingSession,art=false)=>runAgent({engine:'codex',cwd,unattended:true,meetingSession,art,
-    prompt:JSON.stringify({items,text}),signal:AbortSignal.timeout(10000),onEvent:event=>events.push(event)})
+  const run=(items,text='已完成',meetingSession,art=false,options={})=>runAgent({engine:'codex',cwd,unattended:true,meetingSession,art,
+    prompt:JSON.stringify({items,text}),signal:AbortSignal.timeout(10000),onEvent:event=>events.push(event),...options})
   return {cwd,events,run}
 }
+
+test('监控中止美术回合时，最后一张已生成但尚未落盘的图片可进入阶段快照',async t=>{
+  const {run,cwd}=await toolCli(t)
+  const controller=new AbortController()
+  const reason=Object.assign(new Error('检测到停滞'),{code:'stalled'})
+  await assert.rejects(run([{id:'first',type:'imageGeneration',status:'completed',result:png}],
+    '未交付',{roomId:'art-room',topic:'worker',batchArt:true},true,{
+      signal:controller.signal,onActivity:event=>{if(event?.type==='artifact') controller.abort(reason)}
+    }),{code:'stalled'})
+  const file=(await readdir(cwd)).find(name=>/^art-.*\.png$/.test(name))
+  assert.ok(file)
+  assert.deepEqual(await readFile(path.join(cwd,file)),Buffer.from(png,'base64'))
+})
 
 test('美术分批提醒只发送一次，超时接续允许直接复用已落盘图片',async t=>{
   const {run,events,cwd}=await toolCli(t);

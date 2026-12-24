@@ -9,7 +9,7 @@ function byId(key,id) {
   return indexes.get(rows).get(id);
 }
 const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const tabs = {meetings:['任务','TASKS'],workers:['团队','TEAM'],tasks:['历史记录','HISTORY'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES']};
+const tabs = {meetings:['任务','TASKS'],workers:['团队','TEAM'],tasks:['历史记录','HISTORY'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES'],tools:['项目工具','PROJECT TOOLS']};
 const statusText = {stopping:'正在停止',replaced:'已替换',paused:'已暂停',assisting:'等待协作',planning:'协调分工',working:'员工执行中',clarify:'等你回复',queued:'排队中',running:'进行中',waiting:'待确认',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',drafting:'正在拆单',draft:'待派发',review:'待验收',pending:'待审批',approved:'已批准',rejected:'已拒绝',reviewing:'联审中',ready:'待定稿',dispatched:'已派发',idle:'空闲',waiting_approval:'待审批',done:'已完成'};
 const activeRun = r => r && ['queued','running','waiting','waiting_approval'].includes(r.status);
 const failedRun = r => r && !r.superseded && ['interrupted','cancelled','failed'].includes(r.status);
@@ -205,13 +205,14 @@ function draw() {
   $('#project').disabled=!projectId;
   const projectFolder=$('#project-folder');
   projectFolder.hidden=!projectId;
+  projectTools.sync(tab==='tools'?projectId:'');
   $('#project-settings').hidden=!projectId;
   projectFolder.title=byId('projects',projectId)?.workspace || '打开项目文件夹';
   syncUI.header();
   nav();
   const [label,english] = projectId ? tabs[tab] : ['工作项目','PROJECTS'];
   const newMeeting=button('meeting-new','＋ 新建任务','','primary');
-  const topActions = projectId ? ({workers:button('worker-new','＋ 添加员工')+newMeeting,tasks:newMeeting,meetings:meetingId!==newRoom?newMeeting:'',art:'',delivery:''})[tab] : '';
+  const topActions = projectId ? ({workers:button('worker-new','＋ 添加员工')+newMeeting,tasks:newMeeting,meetings:meetingId!==newRoom?newMeeting:'',art:'',delivery:'',tools:''})[tab] : '';
   if(!projectId || !['art','delivery'].includes(tab)) library.reset();
   const reason=byId('projects',projectId)?.blockedReason;
   const pending=projectId && peopleUI.pending();
@@ -222,7 +223,7 @@ function draw() {
   if(threaded) roomThread.render(room,heading);
   else if(desk) conversations.render(desk,heading);
   else {
-    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:taskHistoryView,meetings:meetingsView,art:library.view,delivery:library.view})[tab]();
+    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:taskHistoryView,meetings:meetingsView,art:library.view,delivery:library.view,tools:projectTools.view})[tab]();
     $('#workspace').innerHTML=heading+body;
   }
   $('#workspace').setAttribute('aria-busy','false');
@@ -336,7 +337,7 @@ async function openFolder(workerId) {
 }
 const failureLabels={
   permission:'工具权限受限',auth:'登录或认证失败',network:'连接异常',quota:'额度或频率受限',
-  timeout:'执行超时',model:'模型不可用',empty:'缺少最终答复',protocol:'回复格式异常',
+  stalled:'执行停滞',loop:'重复执行',timeout:'执行超时',model:'模型不可用',empty:'缺少最终答复',protocol:'回复格式异常',
   'codex-runtime':'Codex 运行环境不可用',
   unavailable:'驱动不可用',execution:'执行失败',unconfirmed:'结果待核查',recovery:'文件恢复异常'
 };
@@ -348,10 +349,17 @@ function runFeedback(run,visibleText='') {
   return `<div class="run-feedback"><strong>${e(label)}</strong>${reason}${advice}</div>`;
 }
 function runActivity(run) {
-  if(!data.capabilities?.runtimePolicy || !run || runStatus(run)!=='running' || !run.timeoutMinutes) return '';
-  const stamp=timeOf(run.lastActivityAt || run.startedAt);
-  const idle=run.idleSince?'暂未收到新活动，仍在等待':'';
-  return `<small class="run-activity${idle?' idle':''}">${idle?'<strong>'+idle+'</strong>':''}${stamp?'最近活动 '+e(stamp)+' · ':''}上限 ${e(run.timeoutMinutes)} 分钟</small>`;
+  if(!data.capabilities?.runtimePolicy || !run || !['running','waiting'].includes(runStatus(run)) ||
+    !run.monitorState && !run.timeoutMinutes) return '';
+  const states={working:'正常工作',long:'长耗时操作',approval:'等待审批',loop:'疑似循环',idle:'疑似停滞',stopping:'正在停止'};
+  const state=run.monitorState || 'working';
+  const idle=run.idleSince || state==='loop' || state==='stopping';
+  const stamp=timeOf(run.lastProgressAt || run.lastActivityAt || run.startedAt);
+  const limit=run.timeoutMinutes?'上限 '+run.timeoutMinutes+' 分钟':'不设总时限';
+  const duration=run.elapsedMinutes>0?'已执行 '+run.elapsedMinutes+' 分钟':'执行不足 1 分钟';
+  return `<small class="run-activity${idle?' idle':''}"><strong>${e(states[state] || states.working)}</strong> · ${e(run.monitorDetail || '正在处理任务')}
+    <br>${e(duration)} · ${run.smartMonitor?'智能监控':'固定时限'} · ${e(limit)}
+    <br>最近进展 ${e(stamp)}${run.changedFiles?' · 检测到 '+e(run.changedFiles)+' 个文件变化':''}</small>`;
 }
 function progressLinks(run) {
   const links=[],seen=new Set();
@@ -428,10 +436,33 @@ function apiFields(engine,settings) {
   </fieldset>`;
 }
 const timeBudgets=[
-  {id:'auto',label:'自动（30 或 60 分钟）'},
-  {id:'standard',label:'30 分钟'},
-  {id:'long',label:'60 分钟'}
+  {id:'auto',label:'智能监控'},
+  {id:'fixed',label:'固定时限'},
+  {id:'standard',label:'固定 30 分钟'},
+  {id:'long',label:'固定 60 分钟'}
 ];
+function monitorFields(settings) {
+  const mode=settings.timeBudget==='smart-limit'?'auto':settings.timeBudget || 'auto';
+  const unlimited=settings.timeBudget!=='smart-limit';
+  const custom=mode==='fixed' || mode==='auto' && !unlimited;
+  return `<div class="monitor-fields">
+    ${field('执行监控策略',`<select name="timeBudget">${choiceOptions(timeBudgets,mode)}</select>`)}
+    <label class="choice" data-unlimited ${mode==='auto'?'':'hidden'}><input type="checkbox" name="unlimitedTime" ${unlimited?'checked':''}>不设最长执行时间</label>
+    <label class="field" data-limit ${custom?'':'hidden'}>最长执行时间（分钟）
+      <input name="limitMinutes" type="number" min="1" step="1" required value="${e(settings.limitMinutes ?? 180)}" ${custom?'':'disabled'}>
+    </label>
+    <small data-smart-hint ${mode==='auto'?'':'hidden'}>5 分钟无进展开始检查，连续 30 分钟无进展停止。识别出的长操作延长至 60 分钟。反复执行且结果不变会提前干预。</small>
+    <small>等待人工审批时暂停计时。固定时限关闭停滞和循环判断。单次请求、构建等仍有各自的时限。</small>
+  </div>`;
+}
+function updateMonitorFields(form) {
+  const {timeBudget,unlimitedTime,limitMinutes}=form.elements;
+  const smart=timeBudget.value==='auto';
+  const custom=timeBudget.value==='fixed' || smart && !unlimitedTime.checked;
+  form.querySelector('[data-unlimited]').hidden=!smart;
+  form.querySelector('[data-smart-hint]').hidden=!smart;
+  form.querySelector('[data-limit]').hidden=limitMinutes.disabled=!custom;
+}
 const toolProfiles=[
   {id:'standard',label:'资料与文档'},
   {id:'development',label:'开发'},
@@ -482,10 +513,8 @@ function runtimeFields(engine,settings={}) {
   const commands=!filesOnly && profile!=='standard';
   return `<fieldset class="runtime-fields"><legend>执行设置</legend>
     <div class="model-row">
-      ${field('单次执行上限',`<select name="timeBudget">${choiceOptions(timeBudgets,settings.timeBudget || 'auto')}</select>`)}
       ${gemini?field('工具权限',`<select name="toolProfile" ${filesOnly?'disabled':''}>${choiceOptions(toolProfiles,profile)}</select>`):''}
     </div>
-    <small>自动模式下常规任务 30 分钟，开发或构建任务 60 分钟。连续 5 分钟无新活动时检查执行状态。</small>
     ${mode?field('执行策略',`<select name="executionMode" aria-describedby="execution-hint">${choiceOptions(executionModes(),mode.id)}</select>`)+
       `<small id="execution-hint" aria-live="polite">${e(mode.hint)}</small>`:''}
     ${supportsTerminalSandbox(engine)?sandboxField(engine,settings.terminalSandbox!==false):''}
@@ -499,12 +528,13 @@ function runtimeFields(engine,settings={}) {
   </fieldset>`;
 }
 function runtimeFacts(w) {
-  if(!data.capabilities?.runtimePolicy || !['codex','gemini'].includes(w.engine)) return '';
+  if(!data.capabilities?.runtimePolicy) return '';
   const budget=timeBudgets.find(t=>t.id===w.timeBudget) || timeBudgets[0];
   const profile=toolProfiles.find(t=>t.id===w.toolProfile) || toolProfiles[0];
   const mode=executionMode(w.engine,w.executionMode);
   const count=w.allowedCommands?.length;
-  return `<dt>单次执行上限</dt><dd>${e(budget.label)}</dd>${w.engine==='gemini'?
+  const limit=['fixed','smart-limit'].includes(w.timeBudget)?' · '+w.limitMinutes+' 分钟':budget.id==='auto'?' · 不设总时限':'';
+  return `<dt>执行监控</dt><dd>${e(budget.label+limit)}</dd>${w.engine==='gemini'?
     `<dt>工具权限</dt><dd>${e(profile.label)}${count?' · 已指定 '+e(count)+' 条命令':''}</dd>`:''}
     ${mode?`<dt>执行策略</dt><dd>${e(mode.label)}${mode.id==='files'?' · 终端已禁用':''}</dd>`:''}
     ${supportsTerminalSandbox(w.engine)?`<dt>终端沙箱</dt><dd>${w.terminalSandbox===false?'<strong class="sandbox-off">关闭</strong>':'开启'}</dd>`:''}`;
@@ -562,7 +592,8 @@ function driverFields(engine,worker={}) {
     <input name="modelId" value="${e(manual?model:'')}" placeholder="${e(hint)}" required maxlength="200" spellcheck="false" autocomplete="off"${manual?'':' disabled'}>
     ${channelFor(engine)==='api'?'<small>可直接填写，也可先测试连接，再从模型菜单选择。</small>':''}
   </label>`:''}
-  ${channelFor(engine)==='api'?apiFields(engine,worker.deepseek):cliFields(engine,worker)}`;
+  ${channelFor(engine)==='api'?apiFields(engine,worker.deepseek):cliFields(engine,worker)}
+  ${data.capabilities?.runtimePolicy && data.capabilities.smartMonitor?monitorFields(worker):''}`;
 }
 function workerSettings(form,{discover=false}={}) {
   const fields=form.elements;
@@ -573,6 +604,11 @@ function workerSettings(form,{discover=false}={}) {
   if(fields.cliWorkspace) options.cliWorkspace=fields.cliWorkspace.checked;
   if(data.capabilities?.runtimePolicy && fields.timeBudget) {
     options.timeBudget=fields.timeBudget.value;
+    if(options.timeBudget==='auto' && !fields.unlimitedTime.checked) options.timeBudget='smart-limit';
+    if(!fields.limitMinutes.disabled) {
+      options.limitMinutes=fields.limitMinutes.valueAsNumber;
+      if(!Number.isSafeInteger(options.limitMinutes) || options.limitMinutes<1) throw new Error('最长执行时间必须是正整数分钟');
+    }
     if(data.capabilities.geminiExecutionModes===true && fields.executionMode) options.executionMode=fields.executionMode.value;
     if(supportsTerminalSandbox(fields.terminalSandbox?.dataset.engine)) options.terminalSandbox=fields.terminalSandbox.checked;
     // Omit dormant settings so saving files-only mode preserves prior grants.
@@ -703,6 +739,7 @@ async function copyFileReference(id,el) {
   say(live?'已复制文件路径':'已复制快照链接');
 }
 async function clickAction(action,id,el) {
+  if(action.startsWith('tools-')) return projectTools.click(action,id);
   if(action==='reference-image') return library.previewImage(id);
   if(action==='reference-remove') {
     const owner=el.form.dataset.id;
@@ -744,6 +781,7 @@ async function clickAction(action,id,el) {
     }
     case 'room-reassess':await post('meeting.reassess',{meetingId:id,revision:Number(el.dataset.revision)},'已重新提交待处理的要求');break;
     case 'room-resume-coordination':await post('meeting.resumeCoordination',{meetingId:id,revision:Number(el.dataset.revision)},'已恢复协调，沿用此前成果');break;
+    case 'delivery-history':showDeliveries(id);break;
     case 'room-accept':await post('meeting.accept',{meetingId:id,revision:Number(el.dataset.revision)},'任务交付已验收');break;
     case 'room-usage':await showMeetingUsage(id);break;
     case 'workspace-download':await downloadWorkspace(id,el);break;
@@ -850,6 +888,8 @@ $('#dialog').addEventListener('change',ev=>{
     if(warning) warning.hidden=w?.engine===engine.value;
     form.querySelector('.driver-fields').innerHTML=driverFields(engine.value,w?.engine===engine.value?w:undefined);
     form.querySelector('.form-error').textContent='';
+  } else if(field.name==='timeBudget' || field.name==='unlimitedTime') {
+    updateMonitorFields(form);
   } else if(field.name==='terminalSandbox') {
     form.querySelector('.sandbox-state').textContent=field.checked?'开启':'关闭';
     form.querySelector('#sandbox-hint').textContent=sandboxHint(field.dataset.engine,field.checked);
@@ -1159,7 +1199,7 @@ function comicDetail(task) {
 // Preserve existing deliveries without bringing back the ticket editor.
 function taskHistoryView() {
   const t=selected('tasks',taskId);
-  if(t.workflow==='comic') return panel('漫画工单',comicDetail(t));
+  if(t.workflow==='comic') return panel('漫画工单',comicDetail(t),deliveryButton(t.id));
   const items=(t?.items||[]).map(i=>{
     const run=runFor(i.runId);
     const worker=byId('workers',i.workerId);
@@ -1171,7 +1211,7 @@ function taskHistoryView() {
   const files=forTask('artifacts',t.id).map(a=>button('file',artifactPath(a),a.id)).join('');
   return panel(t.title||'历史记录','<div class="panel-body"><p class="copy">'+e(t.brief)+'</p>'+
     section('分工与执行',items || '<small>暂无执行记录</small>')+section('关联交付',files || '<small>暂无产物</small>')+
-    forTask('runs',t.id).filter(r=>!t.items?.some(i=>i.runId===r.id)).map(runDetails).join('')+accept+'</div>',badge(t.status));
+    forTask('runs',t.id).filter(r=>!t.items?.some(i=>i.runId===r.id)).map(runDetails).join('')+accept+'</div>',deliveryButton(t.id)+badge(t.status));
 }
 function legacyMeeting(m) {
   const runs=projectRows('runs').filter(r=>r.meetingId===m.id || m.runIds?.includes(r.id));
@@ -1299,7 +1339,7 @@ function roomComposer(m,omitDraft=false) {
   return `<form class="room-composer ${m?'':'first-post'}" data-form="${formName}" data-id="${e(id)}">
     ${m?.coordinationError?button('room-resume-coordination','只重试协调',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}
     <label for="room-text">${e(label)}</label>
-    ${sharedWorkspaceEnabled(p)?'<small>新分工在 <code>Shared/Workspace</code> 中依次执行，纯文字员工的交付由工作站代存。</small>':''}
+    ${sharedWorkspaceEnabled(p)?'<small>各分工在独立副本中并行工作，完成后合入 <code>Shared/Workspace</code>。依赖新成果的步骤请分轮安排。</small>':''}
     ${sending?'':attachments.tray(id)}
     <div class="actions task-refs">${(sending?[]:refs.get(id)||[]).map(referenceChip).join('')}</div>
     <textarea id="room-text" name="text" rows="${m?3:5}" maxlength="16000" placeholder="${e(hint)}" data-draft="${e(draftKey)}" ${attachments.get(id).length||refs.get(id)?.length?'':'required'}>${omitDraft?'':e(sessionStorage.getItem(draftKey)||'')}</textarea>
@@ -1376,6 +1416,29 @@ function taskEntries() {
   }
   return sortRecent(all).sort((a,b)=>Number(a.status==='completed')-Number(b.status==='completed'));
 }
+function deliveryButton(id) {
+  const count=id && byId('tasks',id)?.deliveries?.length;
+  return count?button('delivery-history','交付记录 · '+count,id):'';
+}
+function showDeliveries(id) {
+  const task=byId('tasks',id);
+  if(task?.projectId!==projectId) return;
+  const room=projectRows('meetings').find(m=>m.taskId===id);
+  const reports=new Map(room?.entries?.map(item=>[item.id,item.text]));
+  const rows=task.deliveries.slice().reverse().map((d,i)=>{
+    const report=reports.get(d.reportEntryId)||byId('messages',d.reportEntryId)?.content;
+    const files=(d.artifactIds||[]).map(k=>byId('artifacts',k)).filter(a=>a?.projectId===projectId&&a.adopted&&!a.deleted);
+    const url='/api/projects/'+encodeURIComponent(projectId)+'/deliveries/'+encodeURIComponent(id)+'/'+encodeURIComponent(d.id)+'.zip';
+    const download=files.length!==d.fileCount?'<small>部分文件不可用，无法下载完整快照。</small>':
+      files.length?'<a download href="'+url+'">下载本次快照 ZIP</a>':'';
+    return '<details class="entry"'+(i?'':' open')+'><summary><strong>第 '+e(d.number)+' 次交付</strong> · '+
+      e(new Date(d.acceptedAt).toLocaleString('zh-CN'))+' · '+e(d.fileCount)+' 个文件</summary><p>'+e(d.title)+'</p>'+
+      (report?'<p class="copy">'+e(report)+'</p>':'')+
+      (d.minutesPath?'<p class="copy">会议纪要 · '+e(d.minutesPath)+'</p>':'')+
+      '<div class="actions">'+files.map(a=>button('file',a.name,a.id)).join('')+download+'</div></details>';
+  });
+  modal('交付记录',rows.join(''));
+}
 function historyView(old,nav) {
   const matches=m=>old.taskId?old.taskId===m.taskId:!m.taskId&&m.workerId===old.ownerId;
   const messages=projectRows('messages').filter(matches);
@@ -1383,7 +1446,7 @@ function historyView(old,nav) {
     (m.artifactIds||[]).map(k=>button('file',byId('artifacts',k)?.name||'附件',k)).join('')+'</article>').join('');
   const approvals=projectRows('approvals').filter(a=>matches(a)&&a.status==='pending').map(approvalCard).join('');
   const main=panel(old.title,'<div class="panel-body">'+approvals+'<div class="task-history">'+(rows||e(old.brief||''))+'</div></div>',
-    '<div class="actions">'+taskTree.archiveButton(old)+(syncUI.readOnly()||!data.capabilities?.taskMembers?'':button('member-import','接续为任务',old.id,'small primary'))+'</div>');
+    '<div class="actions">'+deliveryButton(old.taskId)+taskTree.archiveButton(old)+(syncUI.readOnly()||!data.capabilities?.taskMembers?'':button('member-import','接续为任务',old.id,'small primary'))+'</div>');
   return '<div class="room-layout"><aside class="room-nav">'+nav+'</aside>'+main+'<aside class="room-sidebar">'+
     panel('执行记录','<div class="room-side-body">'+projectRows('runs').filter(matches).reverse().map(r=>runDetails(r)).join('')+'</div>')+'</aside></div>';
 }
@@ -1424,7 +1487,7 @@ function memberPanel(m,runs=[]) {
   if(!locked && m?.parentId && selected('tasks',m.parentId)?.meetingId===m.id) {
     html='<p class="copy">旧协作任务。接续后会合并原工位对话与交付，并解除原协助派单限制。</p>'+button('member-import','合并并接续','desk-'+m.parentId);
   } else if(done || m?.parentId) {
-    if(!locked&&!m.parentId) html+=button('member-reopen','继续任务',m.id,'small',revision);
+    if(!locked&&!m.parentId&&(!data.capabilities?.deliveryHistory||!taskTree.archived(m))) html+=button('member-reopen','继续任务',m.id,'small',revision);
   } else if(!ids) {
     html=locked?'':button('member-init','设置任务成员',m.id,'small',revision);
   }
@@ -1485,6 +1548,7 @@ function roomStep(m,r,history=false) {
     const issue=runFeedback(r) || (retry?`<p class="copy">${e(r.error || '')}</p>`:'');
     const waiting=!history && ['waiting','waiting_approval'].includes(r.status);
     return `<div class="room-step" data-run="${e(r.id)}"><div class="line"><strong>${e(label)}${r.shared?' · 共享工程':''}</strong><div class="actions">${status}${transfer}</div></div>
+      ${r.status==='queued' && r.queueReason?'<small>'+e(r.queueReason)+'</small>':''}
       ${r.displayPrompt?`<p class="room-step-title">${e(r.displayPrompt)}</p>`:''}
       ${waiting?list('approvals').filter(a=>a.runId===r.id && a.status==='pending').map(approvalCard).join(''):''}
       ${runActivity(r)}${runTimingDetails(r)}${issue}${retry && !history?button('run-retry','重试此步骤',r.id):''}</div>`;

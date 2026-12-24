@@ -80,6 +80,7 @@ export function createComicWorkflow({store,schedule,row,invalid}) {
     checkVersion(task,imageId);
     if(task.status!=='review' || task.comic.phase!=='ready' || task.comic.reviewedImageId!==imageId) throw invalid('这版画稿还没有通过策划审查',409);
     store.adopt(imageId);
+    store.recordDelivery(task.id,{artifactIds:[imageId]});
     return patchTask(task,{status:'completed',comic:{...task.comic,phase:'accepted'}});
   }
   function revise(task,imageId,feedback) {

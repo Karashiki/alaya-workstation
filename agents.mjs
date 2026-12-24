@@ -426,7 +426,10 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       const expected = await turnReady.promise
       const id = params.turnId ?? params.turn?.id
       if (!expected || (id && expected !== id) || (warm && !id)) return
-      if (method?.startsWith('item/') || method === 'turn/completed') onActivity?.()
+      if (method?.startsWith('item/')) {
+        if(method.endsWith('Delta') && params.delta) onActivity?.({type:'stream',label:'正在处理工具输出'})
+        else onActivity?.({type:'pulse'})
+      }
       if (method === 'item/started') {
         const {type, id} = params.item
         if (['commandExecution','fileChange','imageGeneration','mcpToolCall','dynamicToolCall','webSearch','imageView'].includes(type)) {
@@ -435,7 +438,11 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
           tools.set(id, performance.now())
         }
         const labels = { commandExecution: '正在执行命令', fileChange: '正在修改文件', imageGeneration: '正在生成图片' }
-        if (labels[params.item.type]) await onEvent(labels[params.item.type])
+        if (labels[type]) {
+          const long=type==='imageGeneration' || type==='commandExecution' && /\b(unity|msbuild|dotnet|gradle|cmake|pytest|build|test|compile|cargo|ffmpeg)\b/i.test(params.item.command || '')
+          onActivity?.({type:'start',label:labels[type],long})
+          await onEvent(labels[type])
+        }
       }
       if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
         if (params.delta) timing.firstTextMs ??= elapsed(submitted)
@@ -448,6 +455,13 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       }
       if (method === 'item/completed') {
         const item = params.item
+        const failed=item.status==='failed' || item.status==='declined' || !!item.failure || !!item.exitCode
+        if(['commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','imageView'].includes(item.type)) {
+          const evidence=[item.command,item.tool,item.arguments,item.changes,item.query,item.path,item.aggregatedOutput,item.error,item.result]
+          const key=evidence.some(Boolean)?createHash('sha256').update(JSON.stringify([item.type,item.exitCode,item.status,...evidence])).digest('hex'):null
+          onActivity?.({type:'tool',key,failed,label:failed?'工具操作失败':'已完成工具操作'})
+        }
+        if(item.type==='imageGeneration' && failed) onActivity?.({type:'tool',failed,key:'image-failed',label:'图片生成失败'})
         // Wrapped tools sometimes report success even when the nested browser
         // cannot start. A scope reminder must not assert that the test failed.
         if (meetingSession?.phase==='package' && !readOnly && !direct &&
@@ -486,13 +500,14 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
           }
         }
         if (item.type === 'agentMessage' && item.text) messages.set(item.id, { text: item.text, phase: item.phase })
-        if (item.type === 'imageGeneration' && !item.failure) {
+        if (item.type === 'imageGeneration' && !failed) {
           imageItem = item
+          onActivity?.({type:'artifact',label:'已生成图片'})
           if(typeof item.result==='string' && item.result.length) {
             const raw=item.result.replace(/^data:image\/(?:png|jpeg|webp);base64,/i,'')
             generatedHashes.add(createHash('sha256').update(raw,'base64').digest('hex'))
           }
-          if(art && meetingSession?.batchMinutes && ++generatedCount===8) await finishBatch(expected,'本批已生成 8 张图')
+          if(art && (meetingSession?.batchArt || meetingSession?.batchMinutes) && ++generatedCount===8) await finishBatch(expected,'本批已生成 8 张图')
         }
       }
       if (method === 'turn/completed') {
@@ -611,7 +626,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     const started = await client.request('turn/start', turn)
     activeTurn = started.turn.id
     turnReady.resolve(activeTurn)
-    if(art && meetingSession?.batchMinutes) {
+    if(art && meetingSession?.batchMinutes && meetingSession.batchMinutes*48_000<=2147483647) {
       batchTimer=setTimeout(()=>finishBatch(activeTurn,'本批接近执行时限').catch(()=>{}),
         Math.max(1,meetingSession.batchMinutes*48_000-elapsed(start)))
       batchTimer.unref()
@@ -659,6 +674,12 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       client, roomId, threadId:acquiredId, key, prefixHash, generation, sandboxType, rollout, workerId, topic, nativeBuild
     })
     if (!parked) await closeCodex(client, acquiredId || warm?.threadId)
+    // The last successful image can still be in the driver when the monitor
+    // interrupts a turn. Stage it before rollback, never treat it as accepted.
+    if (art && !readOnly && imageItem && signal.aborted && ['timeout','stalled','loop','network'].includes(signal.reason?.code)) {
+      try { await collectImage(imageItem,directory,imageFile) }
+      catch { await onEvent('最后一张图片未能单独取回，已落盘的文件仍按阶段成果处理。') }
+    }
     if (onTiming) {
       // Different CLI releases may send more than one signal per compaction.
       timing.compacted = client.compactions !== generation
@@ -668,7 +689,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   }
 }
 
-export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onHealthProbe, onTiming, unityBuild }) {
+export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onProgress, onHealthProbe, onTiming, unityBuild }) {
   signal.throwIfAborted()
   if (!prompt?.trim()) throw new Error('任务内容不能为空。')
   const settings = model !== undefined || reasoningEffort !== undefined ? normalizeModelSettings(engine, { model, reasoningEffort }) : undefined
@@ -676,7 +697,7 @@ export async function runAgent({ engine, cliWorkspace=false, workerId, threadId,
   if (inputImages.length) throw new Error('当前图像输入需要 Codex CLI。')
   if (engine === 'gemini' && !art) {
     const options={readOnly,cwd,prompt,signal,onEvent,onDelta,onThread,outputSchema,...settings,
-      geminiSettings:geminiSettings && withUserRestrictions(geminiSettings),managedTimeout,onActivity,onHealthProbe}
+      geminiSettings:geminiSettings && withUserRestrictions(geminiSettings),managedTimeout,onActivity,onProgress,onHealthProbe}
     try { return await runGemini({...options,threadId}) }
     catch (error) {
       if (!recoverFromTranscript || !error.missingConversation) throw error

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -127,7 +128,7 @@ export async function runGemini(options) {
   }
 }
 
-async function runTurn({ cwd, readOnly, threadId, prompt, signal, onThread, onEvent, onDelta, onActivity, onHealthProbe, outputSchema,
+async function runTurn({ cwd, readOnly, threadId, prompt, signal, onThread, onEvent, onDelta, onActivity, onProgress, onHealthProbe, outputSchema,
   model, reasoningEffort, managedTimeout, geminiSettings }, binary, logFile, settingsFile) {
   const directory = await realpath(cwd)
   const selected = model || defaultGeminiModel()
@@ -188,7 +189,17 @@ async function runTurn({ cwd, readOnly, threadId, prompt, signal, onThread, onEv
       } else if (event?.event === 'step_update') {
         const step = event.step_update
         started = true
-        if (typeof step?.step_type === 'string' && step.step_type) onActivity?.()
+        if (typeof step?.step_type === 'string' && step.step_type) {
+          if(!onProgress) onActivity?.()
+          else if(step.step_type!=='agent_response') {
+            const tool=step.step_type==='tool'
+            if(tool && ['DONE','FAILED','ERROR'].includes(step.state) && (step.text_delta || step.command || step.error || step.output)) {
+              const key=createHash('sha256').update(JSON.stringify([step.command,step.text_delta,step.output,step.error,step.state])).digest('hex')
+              onProgress({type:'tool',key,failed:step.state!=='DONE',label:'工具已返回'})
+            } else if(step.text_delta) onProgress({type:'stream',label:tool?'正在使用工具':'正在处理任务'})
+            else onProgress({type:'pulse'})
+          }
+        }
         // A draft preceding a tool call is not the final answer. Keep only
         // contiguous deltas from the last assistant step, even without a UI.
         const id = step?.step_index ?? step?.step_id ?? step?.index

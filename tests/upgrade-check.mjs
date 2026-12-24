@@ -107,7 +107,7 @@ async function exercise(phase) {
       if(seed) {
         act('project.configure',{projectId,settings:{autoSummary:false,autoArchive:false}});
         respond=({cwd})=>{
-          assert.equal(cwd,shared);
+          assert.ok(cwd===shared || cwd.startsWith(join(workspace,'Shared','Run-')));
           writeFileSync(join(cwd,sharedName),sharedText(projectId));
           writeFileSync(join(cwd,binaryName),binary);
           return {text:'已交付共享工程'};
@@ -142,7 +142,7 @@ async function exercise(phase) {
       const inputs=seed?[source]:[source,previous];
       const result=draft(projectId)+(seed?'':'\n修订交付');
       const calls=[];
-      respond=({workerId:actor,cwd,threadId,prompt})=>{
+      respond=({workerId:actor,cwd,threadId,prompt,checkout})=>{
         calls.push(actor);
         if(actor===pmId) {
           const first=calls.length===1;
@@ -158,7 +158,11 @@ async function exercise(phase) {
             deliveryType:'files',reviewerIds:[],assignments,artifactIds})};
         }
         assert.equal(actor,workerId);
-        assert.equal(cwd,useShared?shared:join(worker.workspace,'Workspace'));
+        if(useShared) {
+          assert.ok(cwd.startsWith(join(workspace,'Shared','Run-')));
+          checkout?.({edit:[sharedName,binaryName]});
+        }
+        else assert.equal(cwd,join(worker.workspace,'Workspace'));
         if(!seed && !useShared) assert.equal(threadId,oldRoom.threads[workerId]);
         const staged=inputs.map(file=>{
           const bytes=readFileSync(join(cwd,'.inputs',file.id,file.name));

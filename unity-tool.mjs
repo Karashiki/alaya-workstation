@@ -39,7 +39,33 @@ export function buildReceipt(result) {
 
 // The caller supplies the project, workspace and cancellation lifecycle.
 // Neither the model nor an HTTP request can choose a process or a path.
-export function unityBuildSession({workspace, projectName, workerName, signal, approve, onEvent, editorDriver}) {
+// Only the editor process needs exclusive access. Do not hold the slot
+// while preparing a snapshot, waiting for approval or publishing outputs.
+let editorBusy=false
+const editorWaiters=new Set()
+async function withEditor(signal,onEvent,build) {
+  signal.throwIfAborted()
+  if(editorBusy) {
+    onEvent('等待其他构建释放 Unity 编辑器')
+    const waiter=Promise.withResolvers()
+    const cancel=()=>{ if(editorWaiters.delete(waiter)) waiter.reject(signal.reason) }
+    editorWaiters.add(waiter)
+    signal.addEventListener('abort',cancel,{once:true})
+    if(signal.aborted) cancel()
+    try { await waiter.promise }
+    finally { signal.removeEventListener('abort',cancel) }
+  } else editorBusy=true
+  try {
+    signal.throwIfAborted()
+    return await build()
+  } finally {
+    const next=editorWaiters.values().next().value
+    if(next) { editorWaiters.delete(next); next.resolve() }
+    else editorBusy=false
+  }
+}
+
+export function unityBuildSession({workspace, projectName, workerName, signal, approve, onEvent, editorDriver, checkToolGrant, logPublication}) {
   const controller = new AbortController()
   const active = AbortSignal.any([signal,controller.signal])
   let pending, lastResult, refused=false
@@ -64,20 +90,37 @@ export function unityBuildSession({workspace, projectName, workerName, signal, a
         '批准后将以当前 Windows 桌面账号在员工沙箱外运行 Unity。工程中的编辑器脚本、插件和依赖可能访问本机文件及网络。仅在信任该工程时批准。',
         '仅授权本次快照。新产物保存至 Shared/Workspace/Builds/Windows-x64 下的独立目录。'
       ].join('\n')
-      onEvent('Unity 构建申请已提交，等待负责人在员工工位审批')
-      const allowed = await approve(description,active)
+      if (!checkToolGrant) onEvent('Unity 构建申请已提交，等待负责人在员工工位审批')
+      const allowed = checkToolGrant ? await checkToolGrant() : await approve(description,active)
       active.throwIfAborted()
       if (allowed !== true) {
         refused = true
         return failed('负责人未批准本次 Unity 构建。')
       }
-      await staging.verifyUnityStage(stage,active)
-      active.throwIfAborted()
       const outputDir = join(root,'player')
-      const result = await driver.runUnityEditor({editor,projectDir,outputDir,signal:active,onEvent})
+      const result = await withEditor(active,onEvent,async()=>{
+        await staging.verifyUnityStage(stage,active)
+        active.throwIfAborted()
+        if (checkToolGrant && !await checkToolGrant()) return failed('构建授权已失效。')
+        return driver.runUnityEditor({editor,projectDir,outputDir,signal:active,onEvent})
+      })
       active.throwIfAborted()
       if (!result.ok) return {...failed(result.error || 'Unity 构建未成功。'),exitCode:result.exitCode,sourceHash}
-      const output = await staging.publishUnityBuild(workspace,outputDir,active)
+      if (checkToolGrant && !await checkToolGrant()) return failed('构建授权已失效。')
+      onEvent('正在发布 Windows x64 构建产物')
+      let output
+      try {
+        output=await staging.publishUnityBuild(workspace,outputDir,active,onEvent)
+      } catch(error) {
+        active.throwIfAborted()
+        if(!error.diagnostic) throw error
+        let log=''
+        if(logPublication) {
+          try { log=' 本机诊断文件 '+await logPublication(error.diagnostic) }
+          catch { log=' 本机诊断文件写入失败。' }
+        }
+        return {...failed(error.message+log),sourceHash,exitCode:result.exitCode}
+      }
       return {ok:true,sourceHash,output,executable:output+'/'+result.executable,summary:result.summary,exitCode:result.exitCode}
     } catch (error) {
       active.throwIfAborted()

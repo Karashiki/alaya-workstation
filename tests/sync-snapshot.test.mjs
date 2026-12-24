@@ -257,3 +257,20 @@ test('工作站创建的项目可完整重建员工档案与项目资料',async 
   assert.equal(text(join(b.projectDir(project.id),'Management','PROJECT.md')).includes('制作人'),true);
 });
 
+
+test('接管项目保留历史交付及每次验收的文件内容',async t=>{
+  const {a,b,id,game,run,dir}=fixture(t);
+  const task=a.add('tasks',{projectId:id,title:'交付',status:'completed'});
+  for(const version of ['v1','v2']){
+    const r=run();
+    a.before(r);
+    writeFileSync(join(game,'release.txt'),version);
+    const artifact=a.collect(r).find(item=>item.name==='release.txt');
+    a.adopt(artifact.id);
+    a.recordDelivery(task.id,{artifactIds:[artifact.id]});
+  }
+  const {digest}=await exportProject(a,id,dir);
+  await importProject(b,id,dir,digest);
+  const history=b.get('tasks',task.id).deliveries;
+  assert.deepEqual(history.map(d=>text(b.file(d.artifactIds[0]))),['v1','v2']);
+});

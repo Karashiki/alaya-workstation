@@ -46,7 +46,7 @@ export function editTaskTree(project,data,store,invalid) {
       delete node.archived;
     } else node.archived=value;
   }
-  let changed=key;
+  let changed=key,restored=false;
   if(op==='create') {
     if(parent!=='') needFolder(parent);
     changed='group-'+randomUUID();
@@ -65,7 +65,9 @@ export function editTaskTree(project,data,store,invalid) {
     nodes.splice(nodes.indexOf(folder),1);
   } else if(op==='archive'||op==='restore') {
     if(!entries.has(key)) throw invalid('请选择当前项目的任务');
-    archive(locate(key),op==='archive');
+    const node=locate(key);
+    restored=op==='restore' && !!archived(node);
+    archive(node,op==='archive');
   } else if(op==='move') {
     // Materialize the visible default order before placing a row relative
     // to a task that has never been moved.
@@ -80,7 +82,7 @@ export function editTaskTree(project,data,store,invalid) {
     if(parent!=='') needFolder(parent);
     const target=anchor?locate(anchor):null;
     if(target && (target===node||target.parent!==parent)) throw invalid('请重新选择放置位置',409);
-    if(!node.name && archived(node)) archive(node,false);
+    if(!node.name && archived(node)) { archive(node,false);restored=true; }
     node.parent=parent;
     nodes.splice(nodes.indexOf(node),1);
     nodes.splice(target?nodes.indexOf(target)+(after?1:0):nodes.length,0,node);
@@ -94,5 +96,5 @@ export function editTaskTree(project,data,store,invalid) {
   }
   const revision=tree.revision+1;
   store.patch('projects',project.id,{taskTree:{revision,nodes}});
-  return {key:changed,revision};
+  return {key:changed,revision,...(restored?{restored:true}:{})};
 }

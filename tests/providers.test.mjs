@@ -103,6 +103,7 @@ test('额外 CLI 的工程权限只用于已授权的正式任务，文字成果
   act('project.configure',{projectId:project.id,settings:{sharedWorkspace:true}})
   const run=await send('new')
   assert.deepEqual(calls.map(c=>c.cliWorkspace),[false,false,true])
-  assert.equal(calls.at(-1).cwd,store.sharedWorkspace(project.id))
+  assert.ok(calls.at(-1).cwd.endsWith('Run-'+run.id))
+  assert.notEqual(calls.at(-1).cwd,store.sharedWorkspace(project.id))
   assert.equal(store.rows('artifacts').find(a=>a.runId===run.id).name,'test.txt')
 })

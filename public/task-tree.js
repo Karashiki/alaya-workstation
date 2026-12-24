@@ -12,7 +12,9 @@ const taskTree=(()=>{
   const fold=(key,closed)=>localStorage.setItem(pref(key),closed?'1':'0');
   const folders=()=>model().nodes.filter(n=>n.name);
   const attrs=key=>' data-key="'+e(key)+'"';
-  function restoreButton(key,parent,label='恢复',cls='small quiet') {
+  function restoreButton(t,key,parent,label='恢复',cls='small quiet') {
+    if(data.capabilities?.deliveryHistory && t.status==='completed' && !t.parentId &&
+      (t.mode==='collaboration'||t.workflow==='direct')) label='恢复并继续';
     const folder=parent && stored(parent);
     const destination=folder?folderPath(folder):'全部任务（根目录）';
     return button('tree-restore',label,key,cls,'title="恢复到'+e(destination)+'"');
@@ -20,7 +22,7 @@ const taskTree=(()=>{
   function archiveButton(t) {
     if(!canEdit()) return '';
     const key=keyOf(t);
-    return archived(t)?restoreButton(key,stored(key)?.parent,'移出归档','small'):
+    return archived(t)?restoreButton(t,key,stored(key)?.parent,'移出归档','small'):
       button('tree-archive','归档',key,'small','title="仅整理任务，不会验收或停止执行"');
   }
   function order(items){
@@ -52,7 +54,7 @@ const taskTree=(()=>{
       const attention=!inArchive && ['attention','error'].includes(t.signal?.tone);
       return '<div class="tree-row tree-task'+(current?' selected':'')+'"'+attrs(key)+(inArchive?' data-archived="true"':' data-parent="'+e(parent)+'"')+grab+'>'+
         '<button type="button" class="row-select'+(current?' current':'')+'" data-action="meeting-open" data-id="'+e(t.id)+'"'+(current?' aria-current="true"':'')+'><strong>'+dot(key)+e(title)+'</strong><small'+(attention?' class="tree-attention"':'')+'>'+e(t.origin||'')+e(t.signal?.label||statusText[t.status]||t.status)+'</small></button>'+
-        (inArchive?(editable?restoreButton(key,parent):''):menu(key,title))+'</div>';
+        (inArchive?(editable?restoreButton(t,key,parent):''):menu(key,title))+'</div>';
     }
     function branch(key,name,list,depth=0) {
       const top=key==='root'||key==='archive',closed=folded(key);
@@ -78,7 +80,10 @@ const taskTree=(()=>{
     if(p!==projectId)return;
     if(op==='archive') fold('archive',false);
     else if(op!=='remove') reveal(op==='create'?result.key:fields.key);
-    draw();
+    if(result.meetingId) {
+      await clickAction('meeting-open',result.meetingId);
+      $('#room-text')?.focus();
+    } else draw();
   }
   function move(key,parent,anchor,after,revision){
     const orderKeys=order(taskEntries().map(t=>({key:keyOf(t)}))).map(n=>n.key);
@@ -155,5 +160,5 @@ const taskTree=(()=>{
       move(source.key,hit.parent,hit.anchor,hit.mode==='after',source.revision);
     result.catch(err=>say(err.message,true));
   });
-  return {render,archiveButton,click,submit};
+  return {render,archived,archiveButton,click,submit};
 })();

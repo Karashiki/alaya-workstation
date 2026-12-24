@@ -79,8 +79,9 @@ test('工程目录随派单固定，工位可直接编辑工程路径，不因�
   assert.equal(third.shared,false);
   for(const n of [0,1]) {
     const current=n?await turn(n):step;
-    assert.equal(current.cwd,dir);
-    assert.ok(current.geminiSettings.permissions.allow.includes(write));
+    assert.equal(current.cwd,join(project.workspace,'Shared','Run-'+(n?second:first).id));
+    assert.ok(!current.geminiSettings.permissions.allow.includes(write));
+    assert.ok(current.geminiSettings.permissions.allow.includes('write_file('+current.cwd.replaceAll('\\','/')+')'));
     assert.equal(current.geminiSettings.allowNonWorkspaceAccess,false);
     assert.equal(current.geminiSettings.enableTerminalSandbox,true);
     checkCommands(current,[]);

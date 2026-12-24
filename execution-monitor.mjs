@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {watch} from 'node:fs';
 import { isProvisioningFailure } from './codex-runtime.mjs';
 
 const minute=60_000;
@@ -5,80 +7,193 @@ const idleInterval=5*minute;
 const systemClock={now:Date.now,setTimeout,clearTimeout};
 const iso=time=>new Date(time).toISOString();
 
-// Each running CLI assignment owns one clock. Never race the driver with a
-// rejecting Promise: its workspace stays occupied until the process exits.
-export function executionMonitor({parent,minutes,update,report,clock=systemClock}) {
+// Only fingerprints stay in memory. Never persist raw commands, output or file names.
+function fingerprint(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+function cycleCount(history) {
+  let best=1;
+  for(let width=1;width<=4;width++) {
+    let n=1;
+    while((n+1)*width<=history.length &&
+      history.slice(-width).every((v,i)=>v===history[history.length-(n+1)*width+i])) n++;
+    best=Math.max(best,n);
+  }
+  return best;
+}
+
+export function executionMonitor({parent,minutes,smart=true,update,report,clock=systemClock,cwd}) {
   const controller=new AbortController();
   const signal=AbortSignal.any([parent,controller.signal]);
-  let last=clock.now(),saved=last,deadline=last+minutes*minute;
-  let idle=false,pausedAt=null,finished=false,timer,probe;
+  let last=clock.now(),contact=last,saved=last,deadline=minutes?last+minutes*minute:Infinity;
+  let pausedAt=null,finished=false,timer,probe,steer,watcher,operation='',stage=0,warning=false;
+  let state='working',detail='正在处理任务',changedFiles=0,lastLabel=detail;
+  const files=new Set(),history=[],textHistory=[];
+  let fragment='';
   const clear=()=>clock.clearTimeout(timer);
+  const inactive=()=>finished || signal.aborted || pausedAt!==null;
+  function publish(status,label,force=false) {
+    const now=clock.now();
+    if(!force && state===status && now-saved<15000) return;
+    state=status;
+    saved=now;
+    update({monitorState:state,monitorDetail:label,lastActivityAt:iso(contact),lastProgressAt:iso(last),
+      idleSince:stage && pausedAt===null?iso(last):null,changedFiles,elapsedMinutes:Math.floor((now-started-waited)/minute)});
+  }
+  const started=last;
+  let waited=0;
   function arm(at) {
     clear();
-    if(finished || signal.aborted || pausedAt!==null) return;
+    if(inactive()) return;
     timer=clock.setTimeout(check,Math.max(0,Math.min(deadline,at)-clock.now()));
     timer.unref?.();
   }
   function stop(code,message) {
     const reason=Object.assign(new Error(message),{code});
+    publish('stopping','正在停止并保存阶段成果',true);
     report(message);
+    dispose();
     controller.abort(reason);
   }
+  function remind(message) {
+    if(!steer || inactive()) return;
+    try { Promise.resolve(steer(message)).catch(()=>{}); } catch { /* Turn already closed. */ }
+  }
   function check() {
-    if(finished || signal.aborted || pausedAt!==null) return;
+    if(inactive()) return;
     const now=clock.now();
     if(now>=deadline) return stop('timeout','本次执行已达到 '+minutes+' 分钟上限。');
-    if(now-last<idleInterval) return arm(last+idleInterval);
+    const age=now-last;
+    if(age<idleInterval) return arm(last+idleInterval);
     let alive;
-    try { alive=probe?.(); } catch { /* Unknown health is not a disconnect. */ }
+    try { alive=probe?.(); } catch { /* unknown health */ }
     if(alive===false) return stop('network','长时间没有进展，检查发现执行进程或通信通道已断开。');
-    if(!idle) {
-      idle=true;
-      update({idleSince:iso(last),lastActivityAt:iso(last)});
-      report('已连续 5 分钟没有新活动，'+(alive?'进程和通信通道仍连接':'尚未确认进程状态')+'，继续等待。');
+    const grace=operation?30*minute:0;
+    if(smart && age>=30*minute+grace) return stop('stalled','连续 '+(operation?60:30)+' 分钟未观察到有效进展，已停止本次执行。');
+    const next=smart && age>=20*minute+grace?3:smart && age>=15*minute+grace?2:1;
+    if(next===stage) update({elapsedMinutes:Math.floor((now-started-waited)/minute),lastActivityAt:iso(contact)});
+    if(next!==stage) {
+      stage=next;
+      const message=stage===3?'持续未见进展，等待收尾':stage===2?'疑似停滞，正在核对状态':
+        (operation || '暂未收到新进展')+'，'+(alive?'进程仍连接':'连接状态未确认');
+      report(message);
+      publish(operation && stage===1?'long':'idle',message,true);
+      if(stage===2) remind('请核对当前操作是否仍在推进，说明已完成内容和阻塞原因，不要反复执行相同操作。');
+      if(stage===3) remind('请保存已有成果并汇报未完成项和续作位置。停止无效重试。');
     }
     arm(now+idleInterval);
   }
-  function activity() {
-    if(finished || signal.aborted || pausedAt!==null) return;
-    last=clock.now();
-    if(idle || last-saved>=15_000) {
-      if(idle) report('已收到新的执行活动。');
-      update({lastActivityAt:iso(last),idleSince:null});
-      idle=false;
-      saved=last;
+  function activity(event={}) {
+    if(inactive()) return;
+    contact=clock.now();
+    if(event.type==='pulse') {
+      if(contact-saved>=15000) { saved=contact;update({lastActivityAt:iso(contact),elapsedMinutes:Math.floor((contact-started-waited)/minute)}); }
+      return;
     }
+    if(event.type==='start') {
+      operation=event.long?event.label:'';
+      detail=event.label || '正在使用工具';
+      if(!stage && !warning) publish(operation?'long':'working',detail,detail!==lastLabel);
+      lastLabel=detail;
+      return;
+    }
+    if(event.type==='end') { operation=''; return; }
+    if(event.type==='artifact') operation='';
+    if(event.type==='stream' && warning) return;
+    const before=files.size;
+    if(event.type==='file') {
+      if(files.size<10000) files.add(fingerprint(event.name));
+      changedFiles=files.size;
+      if(warning && files.size===before) return;
+    }
+    const tool=event.type==='tool',text=event.type==='text';
+    if(tool) operation='';
+    let key=event.key;
+    if(smart && text && event.chunk) {
+      // Group tiny token deltas. Repeating whitespace or a single punctuation
+      // token is not enough evidence to interrupt a valid response.
+      fragment+=event.chunk;
+      if(fragment.length>=64 || event.chunk.length>=16) {
+        key=fragment;
+        fragment='';
+      }
+    }
+    if(smart && (tool || text) && key) {
+      const recent=tool?history:textHistory;
+      recent.push(fingerprint(key));
+      if(recent.length>40) recent.shift();
+      const count=cycleCount(recent);
+      const threshold=text?6:event.failed?3:4;
+      if(count>=threshold) {
+        if(count>=threshold*2) return stop('loop','检测到重复执行且结果未变化，已停止本次执行。');
+        if(!warning) {
+          warning=true;
+          report('疑似重复执行，正在等待新的结果或处理方式。');
+          publish('loop','重复操作或输出，等待调整',true);
+          remind('多次操作返回了相同结果。请停止重复尝试，换用其他方法或保存成果并报告阻塞原因。');
+        }
+        return;
+      }
+      if(count>1) return;
+    }
+    if(files.size!==before || event.type==='artifact') {
+      history.length=0;
+      textHistory.length=0;
+    }
+    if(tool) { textHistory.length=0; fragment=''; }
+    if(warning && text && (history.length || !key)) return;
+    if(stage) report('已收到新的执行进展。');
+    const recovered=stage || warning;
+    warning=false;
+    stage=0;
+    last=contact;
+    detail=operation || event.label || '正在处理任务';
+    publish(operation?'long':'working',detail,recovered || detail!==lastLabel);
+    lastLabel=detail;
   }
   function pause() {
-    if(finished || signal.aborted || pausedAt!==null) return;
+    if(inactive()) return;
     pausedAt=clock.now();
     clear();
-    idle=false;
-    update({idleSince:null});
+    publish('approval','等待审批，计时已暂停',true);
   }
   function resume() {
-    if(pausedAt===null || finished || signal.aborted) return;
-    deadline+=clock.now()-pausedAt;
+    if(pausedAt===null || signal.aborted || finished) return;
+    const duration=clock.now()-pausedAt;
+    deadline+=duration;
+    waited+=duration;
     pausedAt=null;
     activity();
     arm(last+idleInterval);
   }
+  function dispose() { clear(); watcher?.close(); }
   function finish() {
     if(finished) return;
-    clear();
+    dispose();
     finished=true;
-    probe=null;
-    parent.removeEventListener('abort',clear);
-    update({lastActivityAt:iso(last),idleSince:null});
+    probe=steer=null;
+    parent.removeEventListener('abort',dispose);
+    update({lastActivityAt:iso(contact),lastProgressAt:iso(last),changedFiles,idleSince:null});
   }
-  update({timeoutMinutes:minutes,lastActivityAt:iso(last),idleSince:null});
-  parent.addEventListener('abort',clear,{once:true});
+  update({timeoutMinutes:minutes ?? null,smartMonitor:smart,monitorState:state,monitorDetail:detail,
+    lastActivityAt:iso(contact),lastProgressAt:iso(last),idleSince:null,changedFiles:0,elapsedMinutes:0});
+  parent.addEventListener('abort',dispose,{once:true});
+  if(cwd && smart && !signal.aborted) {
+    try {
+      watcher=watch(cwd,{recursive:process.platform==='win32',persistent:false},(_,name)=>{
+        if(!name || /(^|[\\/])(?:\.|Library[\\/]|Temp[\\/]|Logs[\\/]|node_modules[\\/]|obj[\\/])|(?:\.log|\.tmp)$/i.test(name)) return;
+        activity({type:'file',name,label:'工程文件发生变化'});
+      });
+      watcher.on('error',()=>watcher.close());
+    } catch { /* Event feeds remain active on unsupported volumes. */ }
+  }
   arm(last+idleInterval);
-  return {signal,activity,pause,resume,finish,health:fn=>{probe=fn;},
+  return {signal,activity,pause,resume,finish,health:fn=>{probe=fn;},steer:fn=>{steer=fn;},
     get failure(){return controller.signal.aborted?controller.signal.reason:null;}};
 }
-
 const hints={
+  stalled:'核对最近进展与阶段成果，排除阻塞后再续做。',
+  loop:'请调整任务要求或解决重复报错后再续做。',
   permission:'检查员工的工具权限和已交接的资料，或转交给有权限的员工。',
   auth:'检查该员工的 CLI 登录或 API 密钥，恢复连接后再重试。',
   model:'在「设置模型」核对模型和推理强度。',

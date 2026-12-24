@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { open } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { exclusive, lockKey, textFile, mergeLines } from './versions.mjs';
 
 const tables = new Set([
   'projects', 'workers', 'tasks', 'runs', 'messages', 'artifacts', 'approvals', 'meetings', 'events', 'requests', 'deepseek',
@@ -42,6 +43,13 @@ function identifier(value) {
 function allowedName(name) {
   return typeof name === 'string' && name.length > 0 && !name.includes('\\') &&
     name.split('/').every(part => part && part !== '.' && part !== '..' && !badComponent.test(part));
+}
+
+export function toolWriteName(name) {
+  if(!allowedName(name) || name.length>512 || /[\u202a-\u202e\u2066-\u2069]/.test(name)) return false;
+  const parts=name.split('/');
+  return parts.length<=32 && parts.every(part=>!excluded.has(part.toLowerCase()) &&
+    !archiveExcluded.has(part.toLowerCase()) && !credentialName.test(part) && part.toLowerCase()!=='projecttools');
 }
 
 function within(base, target) {
@@ -244,6 +252,10 @@ function openRecords(root, db) {
   );
   CREATE INDEX IF NOT EXISTS queued_runs ON records(collection)
     WHERE collection='runs' AND json_extract(data,'$.status')='queued';
+  CREATE TABLE IF NOT EXISTS local_tool_permissions (
+    project TEXT NOT NULL, owner TEXT NOT NULL, file TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    PRIMARY KEY(project,owner,file)
+  );
   CREATE TABLE IF NOT EXISTS snapshots (
     run TEXT PRIMARY KEY, baseline TEXT NOT NULL, manifest TEXT, runtimeDirs TEXT NOT NULL DEFAULT '[]'
   );
@@ -324,8 +336,9 @@ function openRecords(root, db) {
   }
   function undoCreated(start) {
     while (created.length > start) {
-      const {filename,stat,backup} = created.pop();
+      const {filename,stat,backup,undoMerge} = created.pop();
       try {
+        if(undoMerge) { undoMerge(); continue; }
         const current = lstatSync(filename,{bigint:true});
         if (current.ino !== stat.ino || current.dev !== stat.dev || current.isSymbolicLink() ||
             path.relative(filename,realpathSync.native(filename))) continue;
@@ -486,7 +499,22 @@ function openRecords(root, db) {
   function runDir(record) {
     if (!record.shared) return chain(workerDir(record.projectId,record.workerId),['Workspace'],false);
     if (get('workers',record.workerId)?.projectId !== record.projectId) throw new Error('员工不属于当前项目');
+    if(record.isolated) return chain(projectDir(record.projectId),['Shared','Run-'+identifier(record.id)],false);
     return sharedWorkspace(record.projectId);
+  }
+
+  // Only remove a directory created by this instance, never a path supplied
+  // by imported run metadata or a replacement junction.
+  const copies=new Map();
+  function discardCopy(run) {
+    const owned=copies.get(run.id);
+    if(!owned) return;
+    copies.delete(run.id);
+    const folder=runDir(run),info=lstatSync(folder,{bigint:true});
+    if(info.dev!==owned.dev || info.ino!==owned.ino || path.relative(folder,realpathSync.native(folder))) {
+      throw new Error('隔离目录已被替换，未清理');
+    }
+    rmSync(folder,{recursive:true,force:true});
   }
 
   // The records in SQLite are authoritative. Documents are projections outside the
@@ -592,9 +620,23 @@ function openRecords(root, db) {
     publish(id,'Deliverables');
     return patch('artifacts',id,{...fields,adopted:true});
   }
-  function saveMinutes(room) {
+  // Artifact IDs address immutable blobs, never the current workspace file.
+  // Keep the manifest on the task so its history travels with project sync.
+  function recordDelivery(taskId,{artifactIds,acceptedAt=new Date().toISOString(),...details}) {
+    const task=get('tasks',taskId);
+    const files=[...new Set(artifactIds)];
+    for(const id of files) {
+      const item=artifact(id);
+      if(item.projectId!==task.projectId || item.deleted || !item.adopted) throw new Error('验收文件不可用');
+    }
+    const history=task.deliveries || [];
+    const delivery={id:randomUUID(),number:history.length+1,title:task.title,acceptedAt,
+      artifactIds:files,fileCount:files.length,...details};
+    return patch('tasks',taskId,{deliveries:[...history,delivery]});
+  }
+  function saveMinutes(room,number=1) {
     const directory = chain(projectDir(room.projectId),['Docs'],true,createFolder);
-    const name = 'meeting-'+identifier(room.id)+'.md';
+    const name = 'meeting-'+identifier(room.id)+(number===1?'':'-v'+number)+'.md';
     const lines = ['# '+room.title,''];
     for (const entry of room.entries) {
       if (entry.role==='system') continue;
@@ -718,11 +760,12 @@ function openRecords(root, db) {
     }
   }
 
-  function walkWorkspace(directory, {shared, omitted=new Set(), baseline=[], mode='snapshot'}, onFile) {
+  function walkWorkspace(directory, {shared, omitted=new Set(), baseline=[], mode='snapshot',imagesOnly=false,onDirectory}, onFile) {
     const unityCaches = shared ? unityCacheFolders(directory, baseline) : null;
     function visit(folder, prefix) {
-      const names=workspaceNames(folder,prefix,mode==='browser');
+      const names=workspaceNames(folder,prefix,imagesOnly);
       if (!names) { omitted.add(prefix); return; }
+      if(prefix) onDirectory?.(prefix);
       for (const name of names) {
         const relative = prefix ? prefix+'/'+name : name;
         try {
@@ -738,7 +781,7 @@ function openRecords(root, db) {
           // or reading an existing delivery, must still fail the snapshot.
           const fromWorkspace=!error.path || within(directory,path.resolve(error.path));
           if (error.code==='ENOENT' && fromWorkspace) continue;
-          if (mode==='browser' && ['ENOTDIR','EBUSY','EACCES','EPERM'].includes(error.code)) continue;
+          if (imagesOnly && ['ENOTDIR','EBUSY','EACCES','EPERM'].includes(error.code)) continue;
           if (fromWorkspace && !error.snapshotPath && ['EBUSY','EACCES','EPERM'].includes(error.code)) {
             error.snapshotPath=relative;
             error.message='无法读取工位快照中的 '+relative+'（'+error.message+'）';
@@ -758,7 +801,7 @@ function openRecords(root, db) {
       throw error;
     }
     const files = [];
-    walkWorkspace(directory, {shared:true,mode:imagesOnly?'browser':'archive'}, (name, path, info) => {
+    walkWorkspace(directory, {shared:true,imagesOnly,mode:imagesOnly?'browser':'archive'}, (name, path, info) => {
       if (!imagesOnly) files.push({name,path});
       else if (fileKind(name) === 'image') files.push({name,filename:path,info});
     });
@@ -781,6 +824,15 @@ function openRecords(root, db) {
     }
     if (!directory && !info) throw new Error('请指定文件');
     return {filename,info};
+  }
+
+  function toolArchive(projectId,relative) {
+    if(!relative) throw new Error('请指定目录');
+    const {filename:workspaceRoot}=workspacePath(projectId,relative,true);
+    if(!workspaceNames(workspaceRoot,relative)) throw new Error('受保护目录');
+    const files=[];
+    walkWorkspace(workspaceRoot,{shared:false,mode:'browser'},(name,path)=>files.push({name,path}));
+    return {workspaceRoot,files};
   }
 
   function workspaceFolder(projectId, relative='') {
@@ -829,6 +881,69 @@ function openRecords(root, db) {
     return {file:await openCheckedFile(entry),kind:fileKind(entry.filename)};
   }
 
+  function writeToolFile(projectId,name,bytes) {
+    if(!toolWriteName(name)) throw new Error('禁止写入此路径');
+    const parts=name.split('/'),leaf=parts.pop();
+    let directory=sharedWorkspace(projectId),prefix='';
+    for(const part of parts) {
+      const next=path.join(directory,part);
+      if(!infoOrNull(next)) mkdirSync(next);
+      prefix=prefix?prefix+'/'+part:part;
+      directory=workspacePath(projectId,prefix,true).filename;
+    }
+    const target=path.join(directory,leaf);
+    if(infoOrNull(target)) workspacePath(projectId,name,false);
+    // Replace atomically, never truncate an existing file through a link.
+    const temp=path.join(directory,'.'+randomUUID()+'.tmp');
+    const fd=openSync(temp,'wx',0o600);
+    try {
+      try { writeFileSync(fd,bytes); } finally { closeSync(fd); }
+      if(path.relative(directory,realpathSync.native(directory))) throw new Error('目录已变更');
+      renameSync(temp,target);
+    } catch(error) {
+      rmSync(temp,{force:true});
+      throw error;
+    }
+    return {bytes:bytes.length};
+  }
+
+  // Machine-local consent stays separate from project records and sync snapshots.
+  const savedTool=db.prepare('SELECT fingerprint FROM local_tool_permissions WHERE project=? AND owner=? AND file=?');
+  const saveTool=db.prepare('INSERT OR REPLACE INTO local_tool_permissions VALUES (?,?,?,?)');
+  const forgetTool=db.prepare('DELETE FROM local_tool_permissions WHERE project=? AND owner=? AND file=?');
+  const forgetProjectTools=db.prepare('DELETE FROM local_tool_permissions WHERE project=?');
+  const toolPermissions={
+    get:(id,owner,file)=>savedTool.get(id,owner,file)?.fingerprint,
+    save:(id,owner,file,fingerprint)=>saveTool.run(id,owner,file,fingerprint),
+    revoke:(id,owner,file)=>file?forgetTool.run(id,owner,file):forgetProjectTools.run(id)
+  };
+
+  function toolDirectory(projectId,owner) {
+    const root=owner==='shared' ? sharedWorkspace(projectId) : runDir({projectId,workerId:owner});
+    const folder=workspaceEntry(root,'ProjectTools','browser');
+    if(folder?.info.isDirectory()) return folder.filename;
+  }
+  function toolNames(projectId,owner) {
+    const dir=toolDirectory(projectId,owner);
+    return dir ? readdirSync(dir).filter(name=>/^[a-z][a-z0-9-]{0,47}\.html$/.test(name)).sort() : [];
+  }
+  async function readProjectTool(projectId,owner,name,headerOnly=false) {
+    const dir=toolDirectory(projectId,owner);
+    if(!dir || !/^[a-z][a-z0-9-]{0,47}\.html$/.test(name)) throw new Error('工具不存在');
+    const entry=workspaceEntry(dir,name,'browser');
+    if(!entry?.info.isFile() || entry.info.size>2*1024*1024) throw new Error('工具文件不可用或超过 2 MiB');
+    const file=await openCheckedFile(entry);
+    try {
+      const buffer=Buffer.alloc(headerOnly?Math.min(entry.info.size,2054):entry.info.size);
+      let offset=0;
+      while(offset<buffer.length) {
+        const {bytesRead}=await file.read(buffer,offset,buffer.length-offset);
+        if(!bytesRead) throw new Error('工具文件已变更');
+        offset+=bytesRead;
+      }
+      return buffer.toString('utf8').replace(/^\uFEFF/,'');
+    } finally { await file.close(); }
+  }
   const imageHashes = new Map(), imageRequests = new Map();
   const imageVersion = stat => [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs,stat.birthtimeMs,stat.nlink].join('/');
   function cachedImageHash({filename,info}) {
@@ -932,11 +1047,16 @@ function openRecords(root, db) {
     }
   }
 
-  function scan(directory, omitted, run, baseline=[], stats) {
+  function scan(directory, omitted, run, baseline=[], stats, copyRoot) {
     const manifest = Object.create(null);
     let buffer;
-    walkWorkspace(directory, {shared:run.shared, omitted, baseline}, (name, filename) => {
+    // Mirror even empty directories (e.g. Unity Assets). Never hard-link a
+    // mutable working file to its source or to an immutable blob.
+    const onDirectory=copyRoot ? name=>chain(copyRoot,name.split('/')) : undefined;
+    walkWorkspace(directory, {shared:run.shared, omitted, baseline,onDirectory}, (name, filename) => {
       manifest[name] = saveBlob(filename, directory, buffer ??= scanBuffer(), stats);
+      if(copyRoot) copyFileSync(blobPath(manifest[name].hash),path.join(copyRoot,name),
+        constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
       if (stats) { stats.files++; stats.bytes += manifest[name].size; }
     });
     return manifest;
@@ -956,7 +1076,60 @@ function openRecords(root, db) {
       }
       return true;
     }));
+    // Absence in a sparse workspace is not a deletion unless the file
+    // was actually opened for edit. Preserve the complete logical manifest.
+    if(run.workMode==='sparse') {
+      const edits=new Set(run.opened || []);
+      for(const [name,file] of baseline) if(!edits.has(name) && !current[name]) current[name]=file;
+    }
     return {baseline,current};
+  }
+
+  const versionable=name=>allowedName(name) && name.split('/').every(p=>
+    !excluded.has(p.toLowerCase()) && !archiveExcluded.has(p.toLowerCase()) && !credentialName.test(p));
+  function checkedBlob(file,buffer) {
+    const source=blobPath(file.hash);
+    verifyBlob(source,lstatSync(source,{bigint:true}),file.hash,file.size,buffer ?? scanBuffer());
+    return source;
+  }
+  function lockedBy(run,name) {
+    if(!exclusive(name)) return;
+    return [...copies.values()].find(c=>c.projectId===run.projectId && c.id!==run.id && c.locks.has(lockKey(name)));
+  }
+  function checkout(run,q) {
+    const owned=copies.get(run.id);
+    if(!owned || run.workMode!=='sparse') throw new Error('本轮按需工作区不可用');
+    const dir=runDir(run),baseline=owned.baseline;
+    const edit=q.edit ?? [],sync=q.sync ?? [],adds=q.add ?? [],release=q.release ?? [];
+    if(![edit,sync,adds,release].every(Array.isArray) || edit.length+sync.length+adds.length+release.length>500 ||
+       (!edit.length && !sync.length && !adds.length && !release.length && q.full!==true)) throw new Error('请选择要签出或同步的文件');
+    const buffer=scanBuffer();
+    for(const name of release) {
+      if(!run.opened?.includes(name) || !versionable(name) ||
+        headFile(dir,name,buffer)?.hash!==baseline[name]?.hash) throw new Error('只能提前释放尚未修改的签出文件');
+    }
+    for(const name of adds) {
+      if(!versionable(name) || Object.hasOwn(baseline,name) || lockedBy(run,name)) throw new Error('路径已存在、不可用或已被独占：'+name);
+    }
+    const edits=new Set(edit),names=new Set([...edit,...sync]);
+    for(const name of names) {
+      if(!versionable(name) || !Object.hasOwn(baseline,name)) throw new Error('文件不在本次工程清单中：'+name);
+      if(edits.has(name) && lockedBy(run,name)) throw new Error('资源已被其他员工独占签出：'+name);
+    }
+    if(q.full===true) for(const name of Object.keys(baseline)) names.add(name);
+    for(const name of names) {
+      if(owned.fetched.has(name)) continue;
+      const parts=name.split('/'),leaf=parts.pop();
+      const target=path.join(chain(dir,parts),leaf);
+      if(infoOrNull(target)) throw new Error('工作区已存在同名文件，请先另存：'+name);
+      copyFileSync(checkedBlob(baseline[name],buffer),target,constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      owned.fetched.add(name);
+    }
+    run.opened=[...new Set([...(run.opened || []).filter(n=>!release.includes(n)),...edits,...adds])];
+    owned.locks=new Set(run.opened.filter(exclusive).map(lockKey));
+    if(q.full===true) run.workMode='full';
+    patch('runs',run.id,{opened:run.opened,workMode:run.workMode});
+    return {ok:true,mode:run.workMode,files:names.size,opened:[...edit,...adds],released:release};
   }
 
   function before(run) {
@@ -964,10 +1137,76 @@ function openRecords(root, db) {
     const stats = {files:0, written:0, bytes:0, writtenBytes:0};
     if (snapshotQuery.get(run.id)) return stats;
     const omitted=new Set();
-    const baseline = scan(runDir(run),omitted,run,[],stats);
+    const source=run.isolated?sharedWorkspace(run.projectId):runDir(run);
+    let folder;
+    if(run.isolated) {
+      omitted.add('.inputs');
+      const parent=chain(projectDir(run.projectId),['Shared'],false);
+      folder=path.join(parent,'Run-'+identifier(run.id));
+      mkdirSync(folder);
+      const {ino,dev}=lstatSync(folder,{bigint:true});
+      copies.set(run.id,{ino,dev,id:run.id,projectId:run.projectId,locks:new Set(),fetched:new Set()});
+    }
+    const sparse=run.workMode==='sparse';
+    const baseline=scan(source,omitted,run,[],stats,sparse?undefined:folder);
+    if(sparse) {
+      copies.get(run.id).baseline=baseline;
+      const index=Object.keys(baseline).filter(versionable);
+      const control=chain(folder,['.alaya-tmp']);
+      writeFileSync(path.join(control,'depot.json'),JSON.stringify(index,null,1),{flag:'wx'});
+      const brief=run.displayPrompt || run.prompt || '';
+      const named=index.filter(name=>brief.includes(name) && !exclusive(name)).slice(0,64);
+      const sync=(run.artifactIds || []).map(id=>get('artifacts',id)).filter(a=>a?.shared &&
+        a.projectId===run.projectId && versionable(a.name) && baseline[a.name]?.hash===a.hash).map(a=>a.name);
+      if(named.length || sync.length) checkout(run,{edit:named,sync});
+      for(const part of ['Assets','ProjectSettings','Packages']) {
+        const info=infoOrNull(path.join(source,part));
+        if(info?.isDirectory() && !info.isSymbolicLink()) chain(folder,[part]);
+      }
+    }
     db.prepare('INSERT INTO snapshots(run,baseline,runtimeDirs) VALUES(?,?,?)')
       .run(run.id, JSON.stringify(baseline),JSON.stringify([...omitted]));
     return stats;
+  }
+
+  function headFile(root,name,buffer) {
+      const parts=name.split('/'),leaf=parts.pop();
+      let dir;
+      try { dir=chain(root,parts,false); }
+      catch(err) { if(err.code==='ENOENT') return; throw err; }
+      const file=path.join(dir,leaf),info=infoOrNull(file);
+      if(!info) return;
+      if(!info.isFile() || info.isSymbolicLink() || info.nlink!==1) throw new Error('无法合入链接或特殊文件：'+name);
+      return saveBlob(file,root,buffer);
+  }
+  // No await between preflight and publication. Each worker owns only its
+  // delta. Recheck live bytes, including creates and deletes, before writing.
+  function publishCopy(run,baseline,current,names) {
+    const root=sharedWorkspace(run.projectId),changes=[],buffer=scanBuffer();
+    const liveHash=name=>headFile(root,name,buffer)?.hash;
+    for(const name of names) {
+      const prior=baseline.get(name)?.hash,next=current[name]?.hash;
+      if(prior===next || name.toLowerCase().startsWith('.inputs/')) continue;
+      const live=liveHash(name);
+      if(live===next) continue;
+      if(live!==prior || lockedBy(run,name)) throw conflict(name);
+      changes.push({name,prior,next});
+    }
+    function apply(name,hash) {
+      if(hash) writeSnapshot(blobPath(hash),root,name);
+      else unlinkSync(path.join(root,name));
+    }
+    for(const {name,prior,next} of changes) {
+      apply(name,next);
+      // collect() can be nested in a larger delivery/meeting transaction.
+      created.push({undoMerge(){
+        if(liveHash(name)===next) apply(name,prior);
+      }});
+    }
+  }
+
+  function conflict(name) {
+    return Object.assign(new Error('合入冲突：'+name+'。未能安全完成本轮交付，已保留原有成果。'),{code:'merge-conflict'});
   }
 
   function importImages(run, directory, imagePaths) {
@@ -992,7 +1231,13 @@ function openRecords(root, db) {
     }
   }
 
-  function collect(run, { imagePaths = [], textFallback } = {}) {
+  function mergeText(file) {
+    if(!file) return null;
+    if(file.size>262144) return;
+    const bytes=readFileSync(checkedBlob(file)),text=bytes.toString('utf8');
+    if(!text.includes('\0') && Buffer.from(text).equals(bytes)) return text;
+  }
+  function collect(run, { imagePaths = [], textFallback, decisions } = {}) {
     identifier(run.id);
     const snapshot = snapshotQuery.get(run.id);
     if (!snapshot) throw new Error('该运行缺少开始前的快照');
@@ -1008,6 +1253,43 @@ function openRecords(root, db) {
       current[name]=saveBlob(filename,directory);
     }
     const names = new Set([...baseline.keys(), ...Object.keys(current)]);
+    if(run.workMode==='sparse') {
+      const opened=new Set(run.opened || []);
+      for(const [name,prior] of baseline) if(current[name]?.hash!==prior.hash && !opened.has(name)) {
+        throw conflict(name+' 未签出');
+      }
+    }
+    // Merge independent source edits before computing delivery hashes. Do
+    // not alter the private draft, so any later failure shelves the original.
+    if(run.isolated) {
+      const merged=[],root=sharedWorkspace(run.projectId);
+      for(const name of names) {
+        const prior=baseline.get(name),next=current[name];
+        if(!next || prior?.hash===next.hash || !versionable(name) || !textFile(name)) continue;
+        const head=headFile(root,name);
+        if(!head || head.hash===prior?.hash || head.hash===next.hash) continue;
+        const [base,latest,mine]=[prior,head,next].map(mergeText);
+        if([base,latest,mine].includes(undefined)) throw conflict(name);
+        let value=/\.(?:json|xml|ya?ml|csv)$/i.test(name)?null:mergeLines(base,latest,mine);
+        if(value===null) {
+          const key=JSON.stringify([name,prior?.hash,head.hash,next.hash]);
+          value=decisions?.get(key);
+          if(value===undefined) {
+            const input={name,base,head:latest,mine};
+            const err=conflict(name);
+            if(decisions && Buffer.byteLength(JSON.stringify(input))<=64000) err.mergeRequest={key,input};
+            throw err;
+          }
+        }
+        baseline.set(name,head);
+        current[name]=textBlob(value);
+        merged.push(name);
+      }
+      if(merged.length) {
+        db.prepare('UPDATE snapshots SET baseline=? WHERE run=?').run(JSON.stringify(Object.fromEntries(baseline)),run.id);
+        patch('runs',run.id,{merged});
+      }
+    }
     return tx(() => {
       const artifacts = [];
       for (const name of names) {
@@ -1024,6 +1306,7 @@ function openRecords(root, db) {
         }));
       }
       db.prepare('UPDATE snapshots SET manifest=? WHERE run=?').run(JSON.stringify(current), run.id);
+      if(run.isolated) publishCopy(run,baseline,current,names);
       return artifacts;
     });
   }
@@ -1038,6 +1321,10 @@ function openRecords(root, db) {
     // become gallery deliveries or inputs to another worker.
     db.prepare('INSERT OR IGNORE INTO interrupted_snapshots(run,manifest) VALUES(?,?)')
       .run(run.id, JSON.stringify(current));
+    if(run.isolated) {
+      db.prepare('UPDATE snapshots SET manifest=baseline WHERE run=?').run(run.id);
+      return counts;
+    }
     // Check the required originals before removing or replacing anything, even
     // when this is recovery after a restart and no object has been verified yet.
     let buffer;
@@ -1116,7 +1403,7 @@ function openRecords(root, db) {
   }
   const partialQuery=db.prepare('SELECT manifest FROM interrupted_snapshots WHERE run=?');
   function progressFiles(run) {
-    if(run.failureKind!=='timeout' || run.recoveryError || run.unconfirmed) return [];
+    if(!['timeout','merge-conflict','stalled','loop','network'].includes(run.failureKind) || run.recoveryError || run.unconfirmed) return [];
     const partial=partialQuery.get(identifier(run.id));
     if(!partial) return [];
     const before=JSON.parse(snapshotQuery.get(run.id).baseline);
@@ -1139,7 +1426,8 @@ function openRecords(root, db) {
     const files=new Map(),visited=new Set();
     for(let prev=prior.get(run.id);prev && !visited.has(prev.id);prev=prior.get(prev.id)) {
       visited.add(prev.id);
-      for(const file of progressFiles(prev)) if(!files.has(file.name)) files.set(file.name,file);
+      for(const file of progressFiles(prev)) if(!files.has(file.name) &&
+        !prev.resolutions?.some(v=>v.name===file.name)) files.set(file.name,file);
     }
     if(!files.size) return;
     const directory=runDir(run),folder='.inputs/progress-'+identifier(run.id);
@@ -1163,8 +1451,8 @@ function openRecords(root, db) {
     return new Set(threadId?seenQuery.all(threadId,run.workerId,run.projectId).flatMap(r=>JSON.parse(r.hashes || '[]')):[]);
   }
 
-  function stage(worker, ids, shared=false) {
-    const directory = runDir({projectId:worker.projectId,workerId:worker.id,shared});
+  function stage(worker, ids, shared=false, run) {
+    const directory = runDir(run ?? {projectId:worker.projectId,workerId:worker.id,shared});
     return [...new Set(ids)].map(id => {
       const record = artifact(id);
       if (record.projectId !== worker.projectId) throw new Error('员工仅可接收本项目的产物');
@@ -1197,6 +1485,12 @@ function openRecords(root, db) {
     });
   }
 
+  function textBlob(text) {
+    if(typeof text!=='string' || Buffer.byteLength(text)>1048576 || text.includes('\0')) throw new Error('文本合并内容无效或超过 1 MiB');
+    const temp=path.join(root,randomUUID()+'.tmp');
+    writeFileSync(temp,text,{flag:'wx'});
+    try {return saveBlob(temp,root);} finally {unlinkSync(temp);}
+  }
   // The portable representation includes file histories which aren't ordinary
   // records. Keep SQL and cache invalidation here, with the other store writes.
   function projectRecords(projectId) {
@@ -1252,8 +1546,8 @@ function openRecords(root, db) {
   };
   const changes = db.prepare('SELECT total_changes() AS n');
   return { rows, queuedRuns, get, add, patch, tx, clearConnection, writeDocument, revision: () => changes.get().n, collectionRevision, desktopRuns, recentEvents,
-    projectDir, workerDir, sharedWorkspace, workspaceFiles,
+    projectDir, workerDir, sharedWorkspace, workspaceFiles, toolArchive, toolNames, readProjectTool, writeToolFile, toolPermissions,
     workspaceFolder, workspaceImages, checkedImageHash, openWorkspaceFile,
-    projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, referenceWorkspace, publish, adopt, saveMinutes,
-    before, collect, rollbackRun, progressFiles, stageProgress, seenImages, stage, file, preview, relative, restore, transfer };
+    projectsRoot, createProject, createWorkspace, nextEmployeeNo, syncWorkspaces, runDir, importFile, attachFile, referenceWorkspace, publish, adopt, recordDelivery, saveMinutes,
+    before, checkout, collect, rollbackRun, discardCopy, progressFiles, stageProgress, seenImages, stage, file, preview, relative, restore, transfer };
 }

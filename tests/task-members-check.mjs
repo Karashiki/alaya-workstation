@@ -214,6 +214,16 @@ try {
   await page.reload();
   await title.filter({hasText:'验收后的标题'}).waitFor();
   await signal.getByText('已验收').waitFor();
+  const runsBefore=app.store.rows('runs').length;
+  await page.locator('[data-action=delivery-history]').click();
+  await page.locator('#dialog-body').getByText('第 1 次交付').waitFor();
+  await page.keyboard.press('Escape');
+  if(await page.locator('.room-tools [data-action=tree-archive]').count())
+    await page.locator('.room-tools [data-action=tree-archive]').click();
+  await page.locator('.room-tools').getByRole('button',{name:'恢复并继续'}).click();
+  await signal.getByText('进行中').waitFor();
+  await page.locator('#room-text').waitFor();
+  assert.equal(app.store.rows('runs').length,runsBefore);
   const room=app.store.rows('meetings')[0];
   const failed=app.store.add('runs',{projectId:project.id,roomId:room.id,workerId:run.workerId,kind:'room-work',
     status:'failed',roomRole:'worker',roomRevision:room.revision,error:'模拟执行失败'});

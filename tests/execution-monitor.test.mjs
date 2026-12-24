@@ -49,10 +49,10 @@ test('只有明确选择的工具和项目脚本可授权，降级清空旧授�
   for(const command of ['npm run build && npm test','node -e "script"','npm test; echo test','*','command(*)','npm test\nnpm test',build.replace('Path .','Path ..')]) {
     assert.throws(()=>settings('development',[command]));
   }
-  assert.equal(budgetMinutes({engine:'codex'},{kind:'room-work',displayPrompt:'制作章节策划'}),30);
-  assert.equal(budgetMinutes({engine:'gemini'},{kind:'room-work',displayPrompt:'Unity 构建'}),60);
+  assert.equal(budgetMinutes({engine:'codex'},{kind:'room-work',displayPrompt:'制作章节策划'}),null);
+  assert.equal(budgetMinutes({engine:'gemini'},{kind:'room-work',displayPrompt:'Unity 构建'}),null);
   assert.equal(budgetMinutes({engine:'codex',timeBudget:'standard'},{kind:'work',displayPrompt:'构建'}),30);
-  assert.equal(budgetMinutes({engine:'deepseek'},{kind:'work'}),undefined);
+  assert.equal(budgetMinutes({engine:'deepseek'},{kind:'work'}),null);
 });
 
 test('Codex 和 Gemini 终端沙箱默认开启，仅接受显式布尔值，旧表单保存时保留原选择',()=>{
@@ -86,6 +86,106 @@ test('单次配置保留更严格的全局审批且不暴露无关设置，原�
   assert.equal(readFileSync(file,'utf8'),original);
   writeFileSync(file,'{');
   assert.throws(()=>withUserRestrictions(settings,file),{code:'permission'});
+});
+
+function smartFixture(options={}) {
+  const clock=fakeClock(),fields={},events=[],messages=[];
+  const m=executionMonitor({parent:new AbortController().signal,clock,minutes:null,
+    update:d=>Object.assign(fields,d),report:e=>events.push(e),...options});
+  m.steer(text=>messages.push(text));
+  m.health(()=>true);
+  return {clock,fields,events,m,messages};
+}
+
+test('智能档不设总时限，审批暂停，只有心跳的进程仍会停滞并先收到提醒',()=>{
+  const {clock,fields,m,messages}=smartFixture();
+  assert.equal(fields.timeoutMinutes,null);
+  for(let i=0;i<50;i++){clock.advance(4);m.activity({type:'artifact',label:'已生成图片'});}
+  assert.ok(!m.signal.aborted);
+  m.pause();clock.advance(120);
+  assert.equal(fields.monitorState,'approval');
+  m.resume();
+  for(let i=0;i<29;i++){clock.advance(1);m.activity({type:'pulse'});}
+  assert.equal(messages.length,2);
+  assert.equal(fields.monitorState,'idle');
+  clock.advance(1);
+  assert.equal(m.failure.code,'stalled');
+  assert.equal(mayAutoRetry('stalled'),false);
+  assert.equal(clock.count,0);
+});
+
+test('长操作延长静默窗口，恢复工作后重计，自定义总上限排除审批',()=>{
+  const {clock,fields,m}=smartFixture();
+  m.activity({type:'start',label:'正在生成图片',long:true});
+  clock.advance(45);
+  assert.equal(fields.monitorState,'idle');
+  assert.ok(!m.signal.aborted);
+  m.activity({type:'artifact',label:'已生成图片'});
+  assert.equal(fields.monitorState,'working');
+  clock.advance(29);
+  assert.ok(!m.signal.aborted);
+  m.finish();
+  const capped=smartFixture({minutes:75});
+  capped.m.pause();capped.clock.advance(90);capped.m.resume();
+  for(let i=0;i<15;i++){capped.m.activity();capped.clock.advance(5);}
+  assert.equal(capped.m.failure.code,'timeout');
+  for(const engine of ['codex','gemini','deepseek']) {
+    for(const limitMinutes of [0,-2,1.5,'30',null]) assert.throws(()=>workerPolicy(engine,{timeBudget:'fixed',limitMinutes}),/正整数/);
+    const policy=workerPolicy(engine,{timeBudget:'smart-limit',limitMinutes:75});
+    assert.equal(budgetMinutes(policy),75);
+    assert.equal(budgetMinutes(workerPolicy(engine,{timeBudget:'auto'},policy)),null);
+  }
+});
+
+test('重复失败和交替循环先干预再停止，真实进展解除警告，不持久化原始操作',()=>{
+  const {m,fields,messages,events}=smartFixture();
+  const step=key=>m.activity({type:'tool',key,failed:true});
+  for(let i=0;i<3;i++)step('private-command');
+  assert.equal(fields.monitorState,'loop');
+  assert.equal(messages.length,1);
+  m.activity({type:'file',name:'private-file'});
+  assert.equal(fields.monitorState,'working');
+  for(let i=0;i<6;i++){step('A');step('B');}
+  assert.equal(m.failure.code,'loop');
+  assert.equal(mayAutoRetry('loop'),false);
+  assert.doesNotMatch(JSON.stringify({fields,messages,events}),/private-/);
+});
+
+test('智能中止等待驱动退出并保留阶段文件，手动重试可接续，原工程不被半成品覆盖',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'alaya-stall-')),store=createStore(root);
+  const clock=fakeClock(),gate=Promise.withResolvers();
+  let job,calls=0;
+  const studio=createStudio(store,{runtimeClock:clock,availability:()=>({codex:true}),runAgent:async args=>{
+    if(++calls===1) {
+      writeFileSync(join(args.cwd,'已完成.txt'),'进度');
+      job=args;
+      await gate.promise;
+      args.signal.throwIfAborted();
+    }
+    const dir=args.prompt.match(/\.inputs\/progress-[\w-]+/)[0];
+    assert.equal(readFileSync(join(args.cwd,dir,'已完成.txt'),'utf8'),'进度');
+    return {text:'接续完成'};
+  }});
+  t.after(async()=>{gate.resolve();studio.shutdown();await until(()=>studio.idle());store.close();rmSync(root,{recursive:true,force:true});});
+  const act=(action,fields)=>studio.action({action,...fields});
+  const p=act('project.create',{name:'恢复',pm:{name:'主持',engine:'codex'}});
+  const w=act('worker.create',{projectId:p.id,name:'员工',engine:'codex',role:'开发'});
+  const r=act('chat.send',{workerId:w.id,mode:'new',text:'制作文件'});
+  await until(()=>job);
+  clock.advance(30);
+  assert.ok(job.signal.aborted);
+  assert.equal(store.get('runs',r.id).status,'running');
+  gate.resolve();
+  await until(()=>studio.idle());
+  const saved=store.get('runs',r.id);
+  assert.equal(saved.failureKind,'stalled');
+  assert.equal(saved.progressCount,1);
+  assert.equal(calls,1);
+  assert.deepEqual(store.progressFiles(saved).map(f=>f.name),['已完成.txt']);
+  assert.throws(()=>readFileSync(join(job.cwd,'已完成.txt')), {code:'ENOENT'});
+  act('run.retry',{runId:r.id});
+  await until(()=>calls===2 && studio.idle());
+  assert.equal(store.get('runs',store.get('runs',r.id).retriedBy).status,'completed');
 });
 
 test('五分钟无活动才探测，审批暂停计时，失联、主动取消和正常完成各自清理计时器',()=>{
@@ -239,7 +339,7 @@ test('虚拟时钟会议中长思考不会误停，普通任务达到上限后�
   });
   const act=(action,data)=>studio.action({action,...data});
   const {id:projectId}=act('project.create',{name:'时限演练',pm:{name:'主持人',engine:'gemini'}});
-  const hire=role=>act('worker.create',{projectId,role,name:role,engine:'gemini'});
+  const hire=role=>act('worker.create',{projectId,role,name:role,engine:'gemini',timeBudget:role==='策划'?'standard':'long'});
   const planner=hire('策划'),developer=hire('Unity 构建');
   writeFileSync(join(planner.workspace,'Workspace','稿件.md'),'开工前');
   const {id}=act('meeting.open',{projectId,text:'策划与构建并行'});

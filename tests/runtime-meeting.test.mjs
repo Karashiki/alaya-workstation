@@ -111,7 +111,7 @@ test('模拟 Gemini 协作会议中各岗位的权限边界、只读调整、权
     assert.equal(permits(allow,'npm run build'),w===developer);
     assert.equal(permits(allow,'npm test'),w===tester);
     assert.equal(permits(allow,'npm run build && npm test'),false);
-    assert.equal(runs(w)[0].timeoutMinutes,w===developer?60:30);
+    assert.equal(runs(w)[0].timeoutMinutes,w===writer?null:w===developer?60:30);
   }
 
   act('meeting.say',{meetingId,text:'保留原有分工，汇总时说明验证结果。'});

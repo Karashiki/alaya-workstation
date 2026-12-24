@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { workspaceEnabled } from './providers.mjs';
 import { namedTransfer } from './meeting-transfer.mjs';
 import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxHandoffFiles, meetingThreadKey, passiveText, staffList, workerPrompt, workPhase } from './room-context.mjs';
@@ -40,7 +40,7 @@ const reviewSchema = {
 };
 const active = new Set(['queued','running','waiting']);
 const failed = new Set(['failed','interrupted','cancelled']);
-const maxWaves = 16;
+export const defaultMaxWaves = 32;
 const maxHostPromptChars = 120000;
 
 function readObject(result) {
@@ -98,11 +98,26 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     return saveStatus(room,ids.length && room.status==='review'?'review':'clarify',
       {...fields,activeRunIds:[],rosterChanged:false,singleRound:false});
   }
+  function rememberAcceptance(room,accepted,minutesPath) {
+    const end=room.entries.indexOf(accepted);
+    const report=room.entries.slice(0,end<0?room.entries.length:end).findLast(e=>!e.superseded && (e.role==='worker' || e.role==='coordinator'));
+    store.recordDelivery(room.taskId,{artifactIds:accepted.artifactIds,acceptedAt:accepted.createdAt,
+      title:room.title,revision:room.revision,minutesPath,reportEntryId:report?.id});
+  }
+  function preserveAcceptance(room) {
+    if(!room.minutesPath || row('tasks',room.taskId).deliveries?.length) return;
+    const accepted=room.entries.findLast(e=>e.role==='user' && e.text==='已验收本次交付。');
+    if(accepted) rememberAcceptance(room,accepted,room.minutesPath);
+  }
   function reopen(id,revision){
     const room=getRoom(id);
     if(room.revision!==revision || room.status!=='completed' || room.parentId) throw invalid('任务状态已变化',409);
+    preserveAcceptance(room);
     store.patch('tasks',room.taskId,{archivedAt:null});
-    return saveStatus(room,'clarify',{revision:revision+1,entries:[...room.entries,entry('system','已继续任务。')]});
+    return saveStatus(room,'clarify',{revision:revision+1,reopened:true,waves:0,
+      activeRunIds:[],pendingCoordination:false,resultArtifactIds:[],candidateIds:room.resultArtifactIds,
+      reviews:{},reviewerIds:[],deliveryType:null,
+      entries:[...room.entries,entry('system','任务已重新开启，等待下一步要求。')]});
   }
   function single(room,worker){
     if(!worker) throw invalid('该成员暂时不可用，请检查连接或调整成员',409);
@@ -176,8 +191,10 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
   }
   function coordinate(room,ready,queries=[]) {
     room=normalizeRoster(room);
-    if(!queries.length && room.waves>=maxWaves) return saveStatus(room,'clarify',{activeRunIds:[],entries:[...room.entries,
-      entry('system','本轮协作已达到执行轮次上限。可以说明还需修改哪一点，或要求整理当前成果。')]});
+    const settings=row('projects',room.projectId).settings;
+    const limit=settings?.maxWaves ?? defaultMaxWaves;
+    if(!queries.length && settings?.unlimitedWaves!==true && room.waves>=limit) return saveStatus(room,'clarify',{activeRunIds:[],entries:[...room.entries,
+      entry('system','已完成 '+room.waves+' 轮 PM 协调，达到项目上限（'+limit+' 轮）。成果已保留。发言可开启新一轮协作，也可在项目设置中调整上限。')]});
     const roster=staff(room,ready);
     if(room.memberIds?.length===1) return single(room,roster[0]);
     if(room.memberIds && !room.memberIds.length) throw invalid('请添加任务成员');
@@ -276,7 +293,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     // still busy. Their part of this wave can still be revised immediately.
     const inWave=room.status==='working' && (prior || previous.some(r=>active.has(r.status)));
     const candidates=inWave ? jobs : [];
-    const fields={entries,inputIds,singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false,revision:room.revision+1,waves:0,resultArtifactIds:[],
+    const fields={entries,inputIds,reopened:false,singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false,revision:room.revision+1,waves:0,resultArtifactIds:[],
       ...(room.resultArtifactIds?.length?{candidateIds:room.resultArtifactIds}:{}),
       pendingCoordination:false,coordinationError:null,adjustmentId:null};
     if(candidates.length) {
@@ -555,8 +572,60 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       if(run.roomRevision===room.revision) recordReview(reviews,run,verdict,text);
     }
     return patch(room,{reviews,entries:[...room.entries,entry('worker',text,{
-      workerId:run.workerId,runId:run.id,artifactIds:outputIds,inputIds:run.artifactIds || [],verdict
+      workerId:run.workerId,runId:run.id,...(artifacts.some(a=>a.deleted)?{deletedNames:artifacts.filter(a=>a.deleted).map(a=>a.name)}:{}),artifactIds:outputIds,inputIds:run.artifactIds || [],verdict
     })]});
+  }
+  // Compare completed waves only. Keep bounded fingerprints across restarts,
+  // never model prompts, generated IDs, file contents or the PM's summaries.
+  function checkProgress(room,runs) {
+    const history=room.progressRevision===room.revision ? room.recentWaves || [] : [];
+    const digest=values=>createHash('sha256').update(JSON.stringify(values.sort())).digest('hex');
+    const normalize=text=>(text || '').normalize('NFKC').toLowerCase()
+      .replace(/第\s*\d+\s*(轮|次)/g,'').replace(/[\s,，。!?！？、;；]+/g,'');
+    const fileKey=id=>{
+      const a=row('artifacts',id);
+      return [a.name,a.hash];
+    };
+    const current=new Map(runs.filter(r=>r.roomRevision===room.revision && !r.superseded).map(r=>[r.id,r]));
+    const reports=room.entries.filter(e=>e.role==='worker' && !e.superseded && current.has(e.runId));
+    if(!reports.length) return {fields:{}};
+    const files=[],tasks=[],responses=[],reviews=[];
+    for(const e of reports) {
+      const run=current.get(e.runId);
+      const inputs=digest((e.inputIds || []).map(fileKey));
+      tasks.push([run.kind,run.phase,normalize(run.displayPrompt),inputs]);
+      // A text-only reply is auto-saved with a new run ID. Its content
+      // is already represented by the response, not a separate deliverable.
+      for(const id of e.artifactIds) {
+        const file=fileKey(id);
+        if(file[0]!=='meeting-'+run.id+'.md') files.push(file);
+      }
+      for(const name of e.deletedNames || []) files.push([name,'deleted']);
+      const response=[run.kind,run.phase,e.verdict || '',normalize(e.text),inputs];
+      responses.push(response);
+      if(e.verdict) reviews.push(response);
+    }
+    const stalled=reports.every(e=>/^(?:本轮|仍然|依旧|再次|还是|目前|操作|构建|执行|任务|测试|编译|打包|重试)*(?:失败|未通过|无法继续|没有进展|无进展|报错|被阻塞|受阻|未解决|没有变化|error|failed|blocked)/i.test(normalize(e.text)));
+    const wave={stalled,files:files.length?digest(files):null,tasks:digest(tasks),responses:digest(responses),
+      reviews:reviews.length?digest(reviews):null};
+    const recentWaves=[...history.slice(-7),wave];
+    const fields={progressRevision:room.revision,recentWaves};
+    const last=recentWaves.slice(-3);
+    const same=key=>last.every(w=>w[key]===wave[key]);
+    if(last.length===3 && same('files') && same('reviews')) {
+      if(last.every(w=>w.stalled)) return {fields,reason:'连续 3 轮员工反馈受阻，未发现新的文件或复核进展'};
+      if(same('responses')) return {fields,reason:'连续 3 轮员工反馈重复，未发现新的文件或复核进展'};
+      if(room.deliveryType==='files' && same('tasks') && !wave.reviews)
+        return {fields,reason:'连续 3 轮重复派发相同分工，未发现新的文件成果'};
+    }
+    // Catch repeating multi-step loops, including reverting to an earlier version.
+    for(const period of [2,3,4]) {
+      if(recentWaves.length<period*2) break;
+      const cycle=recentWaves.slice(-period*2);
+      if(cycle.slice(period).every((w,i)=>w.files===cycle[i].files && w.responses===cycle[i].responses &&
+        w.tasks===cycle[i].tasks)) return {fields,reason:'最近 '+cycle.length+' 轮分工和成果出现重复循环'};
+    }
+    return {fields};
   }
   function remaining(room) {
     if(room.adjustmentId || room.stoppingIds?.length) return room;
@@ -598,7 +667,10 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     }
     // Persist the handoff with the worker snapshot. The scheduler consumes it
     // in another transaction, including after a restart between these steps.
-    return saveStatus(room,'planning',{activeRunIds:[],pendingCoordination:true});
+    const {fields,reason}=checkProgress(room,runs);
+    if(reason) return saveStatus(room,'clarify',{...fields,activeRunIds:[],pendingCoordination:false,
+      entries:[...room.entries,entry('system',reason+'，已暂停自动派工。已有成果已保留，请说明下一步或要求整理成果。')]});
+    return saveStatus(room,'planning',{...fields,activeRunIds:[],pendingCoordination:true});
   }
   function advance(room,ready) {
     return coordinate(patch(room,{pendingCoordination:false}),ready);
@@ -689,7 +761,10 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     if(room.status!=='review' || revision!==room.revision) throw invalid('会议内容或交付状态已更新，请刷新后验收',409);
     for(const id of room.resultArtifactIds) store.adopt(id);
     const entries=[...room.entries,entry('user','已验收本次交付。',{artifactIds:room.resultArtifactIds})];
-    const minutesPath=store.saveMinutes({...room,entries});
+    preserveAcceptance(room);
+    const number=(row('tasks',room.taskId).deliveries?.length || 0)+1;
+    const minutesPath=store.saveMinutes({...room,entries},number);
+    rememberAcceptance(room,entries.at(-1),minutesPath);
     return saveStatus(room,'completed',{entries,minutesPath});
   }
   function rememberThread(run,id,recovered) {
@@ -708,6 +783,6 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const schema=run.roomRole==='coordinator'?(run.catalogLookup?lookupSchema:decisionSchema):run.kind==='room-review'?reviewSchema:undefined;
     return {threadId:room.threads[meetingThreadKey(run)],unattended:true,recoverFromTranscript:true,outputSchema:['codex','gemini'].includes(run.engine)?schema:undefined};
   }
-  return {open,say,setMembers,reopen,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,options,advance,pauseCoordination,resumeCoordination,
+  return {open,say,setMembers,reopen,preserveAcceptance,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,options,advance,pauseCoordination,resumeCoordination,
     isCurrent,readChanges,applyChanges};
 }

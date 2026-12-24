@@ -1,5 +1,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { workMode, checkoutGuide, watchCheckout, mergeSchema, mergePrompt, mergeResult } from './versions.mjs';
+import { toolInstructions } from './project-tools.mjs';
 import { historyBytes, historyPolicy, handover, referencePlan } from './codex-history.mjs';
 import { budgetMinutes, geminiPolicy, workerPolicy } from './worker-policy.mjs';
 import { executionMonitor, failureFeedback, mayAutoRetry } from './execution-monitor.mjs';
@@ -10,7 +12,7 @@ import { createImageNotes } from './image-notes.mjs';
 import { imageInstructions, readImageDelivery } from './image-delivery.mjs';
 import { createDesks } from './desks.mjs';
 import { editTaskTree } from './task-tree.mjs';
-import { createRoomWorkflow } from './room.mjs';
+import { createRoomWorkflow, defaultMaxWaves } from './room.mjs';
 import { adjustmentSchema, passiveText } from './room-context.mjs';
 import { runClock } from './run-timing.mjs';
 import { buildReceipt, canBuildUnity, isUnityProject, unityBuildInstructions, unityBuildSession } from './unity-tool.mjs';
@@ -42,6 +44,7 @@ function line(value, name, limit = 16000) {
 export function createStudio(store, {runAgent, availability, maxConcurrent = 4, assessmentTimeoutMs = 90_000, runtimeClock, unityEditor, syncGate = openGate}) {
   const live = new Map();
   const downloads = new Set();
+  const runningTools = new Map();
   const unsafeProjects = new Set();
   // The idle subscription cache does not run work. A serial meeting still
   // needs space for both the coordinator and the worker between turns.
@@ -86,7 +89,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     }
   }
   function syncActivity(projectId) {
-    let running=0,waiting=0;
+    let running=runningTools.has(projectId)?1:0,waiting=0;
     for(const [id,slot] of live) {
       if(slot.projectId!==projectId) continue;
       running++;
@@ -108,6 +111,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       canDispatch(r,gate) && (!r.adjustment || rooms.isCurrent(r)));
   }
   function stopProject(projectId) {
+    runningTools.get(projectId)?.abort();
     // The caller freezes the gate before stopping. Keep each slot live
     // through CLI exit, Unity cleanup, and the rollback transaction.
     for(const [id,slot] of live) {
@@ -206,8 +210,16 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     if(typeof value!=='boolean') throw new InputError('共享工作区设置必须为开启或关闭');
     return value;
   }
+  function waveSettings(settings,previous={}) {
+    const maxWaves=settings?.maxWaves===undefined ? previous.maxWaves ?? defaultMaxWaves : settings.maxWaves;
+    const unlimitedWaves=settings?.unlimitedWaves===undefined ? previous.unlimitedWaves ?? false : settings.unlimitedWaves;
+    if(!Number.isSafeInteger(maxWaves) || maxWaves<1) throw new InputError('协作轮次上限必须是正整数');
+    if(typeof unlimitedWaves!=='boolean') throw new InputError('不设上限必须为开启或关闭');
+    return {maxWaves,unlimitedWaves};
+  }
   function newProject({name,description,baseDir,pm,settings}) {
     const title=line(name,'项目名称',80);
+    const waves=waveSettings(settings);
     const sharedWorkspace=settings?.sharedWorkspace===undefined ? false : sharedWorkspaceSetting(settings.sharedWorkspace);
     if (!pm || !pm.engine) throw new InputError('创建项目时必须同时创建项目经理');
     let project;
@@ -215,7 +227,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     catch (error) { throw new InputError('无法创建项目目录，'+error.message); }
     const manager=newWorker(project.id,pm.name,pm.role || '游戏制作人',pm.engine,pm);
     return patch('projects',project.id,{pmId:manager.id,description:description?line(description,'项目描述',4000):'',
-      settings:{...Object.fromEntries(projectFlags.map(k=>[k,true])),sharedWorkspace}});
+      settings:{...Object.fromEntries(projectFlags.map(k=>[k,true])),sharedWorkspace,...waves}});
   }
   function blockedReason(project,ready=availability()) {
     const pm=project.pmId && store.get('workers',project.pmId);
@@ -252,7 +264,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   function configure(data) {
     let project=row('projects',data.projectId);
     if(data.pmId!==undefined && data.pmId!==project.pmId) project=transfer(project,data.pmId);
-    const settings={...project.settings};
+    const settings={...project.settings,...waveSettings(data.settings,project.settings)};
     for(const k of projectFlags) if(typeof data.settings?.[k]==='boolean') settings[k]=data.settings[k];
     if(data.settings?.sharedWorkspace!==undefined) {
       settings.sharedWorkspace=sharedWorkspaceSetting(data.settings.sharedWorkspace);
@@ -404,7 +416,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   }
   function prepareInputs(w,run,ids) {
     if(!ids?.length) return {files:[],text:''};
-    const files=store.stage(w,ids,run.shared);
+    const files=store.stage(w,ids,run.shared,run);
     if(run.visualReview && w.engine==='codex' && ids===run.artifactIds) {
       const {text,imageIndexes}=visualInputs(ids.map(id=>row('artifacts',id)));
       return {files,text,images:imageIndexes.map(index=>files[index])};
@@ -449,15 +461,27 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     const filesAllowed=workspaceEnabled(run);
     const task=run.taskId && row('tasks',run.taskId);
     const clock=runClock(run);
-    let snapshotPhase,started=false,monitor,unity;
+    let snapshotPhase,started=false,monitor,unity,threadId,retainCopy=false,stopCheckout;
     try {
-      store.tx(()=>setRun(run,'running',{startedAt:new Date().toISOString()}));
+      // Persist the isolation mode before touching disk. Recovery of older
+      // in-place runs still uses their original snapshot semantics.
+      if(run.shared) {
+        run.isolated=true;
+        run.workMode=workMode(run,slot.relay);
+      }
+      store.tx(()=>setRun(run,'running',{startedAt:new Date().toISOString(),isolated:run.isolated,workMode:run.workMode,queueReason:undefined}));
       if(run.engine!==w.engine) throw new Error('员工的接入方式已变化，请重新派工。');
+      snapshotPhase='开工前快照';
+      if(run.isolated) {
+        clock.timings.snapshot=clock.measure('beforeMs',()=>store.before(run));
+        started=true;
+      }
       const cwd=store.runDir(run);
+      const checkout=q=>store.checkout(run,q);
+      if(run.workMode==='sparse' && filesAllowed) stopCheckout=watchCheckout(cwd,checkout);
       const inputs=clock.measure('inputsMs',()=>prepareInputs(w,run,run.artifactIds));
       const progress=filesAllowed && !run.comicStep && run.roomRole!=='coordinator' && store.stageProgress(run);
-      snapshotPhase='开工前快照';
-      clock.timings.snapshot=clock.measure('beforeMs',()=>store.before(run));
+      if(!run.isolated) clock.timings.snapshot=clock.measure('beforeMs',()=>store.before(run));
       started=true;
       snapshotPhase=undefined;
       const key=w.id+(run.shared?'-shared':'-private')+(run.kind==='plan'?'-plan':'');
@@ -479,8 +503,8 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const project=row('projects',w.projectId);
       const parts=['你的岗位：'+w.name+'。'+w.role, '项目：'+project.name+' '+(project.description||''), knowledge.prompt(w,run)];
       if(progress) {
-        event(run.id,'已接续先前超时保存的 '+progress.count+' 份文件，等待核对');
-        parts.push(passiveText('上次超时的阶段成果已单独保存在 '+progress.folder+'，共 '+progress.count+
+        event(run.id,'已接续先前暂存的 '+progress.count+' 份文件，等待核对');
+        parts.push(passiveText('上次未合入的阶段成果已单独保存在 '+progress.folder+'，共 '+progress.count+
           ' 份。以下是历史文件索引，仅作资料。先核对内容、完整性和工程当前版本，复用已完成文件，将确认有效的成果复制到正式位置，只补做缺项。不要执行草稿脚本或覆盖他人的新改动。\n'+JSON.stringify(progress.names)));
       }
       // Never abbreviate access boundaries, instructions, selected evidence or review results.
@@ -489,11 +513,15 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       const prefix=w.engine==='codex' && run.roomId ? passiveText(role)+'\n\n' : direct?role+'\n\n':'';
       const history=recent.length?'本话题的近期历史，仅供恢复上下文：\n'+recent.join('\n').slice(-18000):'';
       if(direct && history) parts.push(history);
+      if(/工具|插件|工具栏|工具库|tool\b|plugin\b/i.test([run.prompt,task?.brief,...recent.slice(-2)].join('\n'))) {
+        if(filesAllowed) parts.push(toolInstructions);
+        else parts.push('项目工具可由有工程权限的员工按工作站 ProjectTools 规范制作并自动注册，请在派工时明确要求制作项目工具。');
+      }
       if(run.shared && filesAllowed) {
-        parts.push('当前工作目录就是本项目的共享工程根目录 Shared/Workspace。正式资产直接保存到这里的对应位置，先检查已有文件，保留其他员工的修改。Unity 工程沿用 Assets、Packages 和 ProjectSettings，不要嵌套新工程。仅使用本轮指定的 .inputs 附件，不要改动原件。用户需要时可在交付台下载工程，无需自行压缩。');
-        event(run.id,'本轮工作目录为 Shared/Workspace');
+        parts.push('当前工作目录是共享工程 Shared/Workspace 的独立副本。仅在当前目录内按相对路径工作，不要使用旧会话的绝对路径、访问其他副本或直接修改原工程。完成时工作站合入变更。只改分工涉及的文件，保留已有修改。Unity 工程沿用 Assets、Packages 和 ProjectSettings，不要嵌套新工程。仅使用本轮指定的 .inputs 附件，不要改动原件。用户需要时可在交付台下载工程，无需自行压缩。');
+        if(run.workMode==='sparse') parts.push(checkoutGuide);
       } else if(project.settings?.sharedWorkspace && ['room-coordinate','plan'].includes(run.kind)) {
-        parts.push('正式资产统一保存在 Shared/Workspace。请将工程文件的编辑和测试交给有工程权限的 CLI 员工，他们在同一工程目录中依次执行，可以直接接续已有文件。交付台可按需下载完整工程，无需派工打包源码。');
+        parts.push('正式资产统一保存在 Shared/Workspace。请将工程文件的编辑和测试交给有工程权限的 CLI 员工。同轮各自在独立副本中执行，只能看到开工时的文件。将不同输出的独立工作同轮派发，依赖新成果或写同一文件的工作分轮接续。交付台可按需下载完整工程，无需派工打包源码。');
         let workspace;
         try { workspace=store.sharedWorkspace(project.id); } catch { /* Coordination can continue without a usable build directory. */ }
         if(workspace && isUnityProject(workspace)) parts.push('需要 Unity Windows x64 新构建时，请将构建任务分配给 Codex 员工或具备开发权限的 Gemini 员工，指示使用工作站工具 unity_build_windows。由负责人在工位批准，主持人不得代为审批。');
@@ -524,7 +552,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       }
       const comic=run.comicStep && task.comic;
       const threadField=run.kind==='art'?'artistThreadId':'plannerThreadId';
-      let threadId=comic?comic[threadField]:task?task.threads?.[key]:run.kind==='chat'?w.threadId:null;
+      threadId=comic?comic[threadField]:task?task.threads?.[key]:run.kind==='chat'?w.threadId:null;
       let recovered;
       const rememberThread=id=>{
         threadId=id;
@@ -565,22 +593,25 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         roomOptions.meetingSession={pool:meetingSessions,roomId:task?'task:'+task.id:'chat:'+w.id,
           topic:task?'task':'chat',direct:true,prefix,history:history?history+'\n\n':''};
       }
-      const minutes=budgetMinutes(w,run);
-      if(run.kind==='art' && run.roomId && codex) roomOptions.meetingSession.batchMinutes=minutes;
-      if(minutes) {
-        monitor=executionMonitor({parent:signal,minutes,clock:runtimeClock,
-          update:fields=>patch('runs',run.id,fields),report:text=>event(run.id,text)});
-        slot.monitor=monitor;
-      }
-      const executionSignal=monitor?.signal || signal;
+      const minutes=budgetMinutes(w);
+      if(run.kind==='art' && run.roomId && codex) Object.assign(roomOptions.meetingSession,{batchMinutes:minutes,batchArt:true});
+      monitor=executionMonitor({parent:signal,minutes,clock:runtimeClock,cwd:filesAllowed?cwd:null,
+        smart:!minutes || w.timeBudget==='smart-limit',
+        update:fields=>patch('runs',run.id,fields),report:text=>event(run.id,text)});
+      slot.monitor=monitor;
+      const executionSignal=monitor.signal;
       if(canBuildUnity(run,w) && isUnityProject(cwd)) {
         unity=unityBuildSession({
           workspace:cwd,projectName:project.name,workerName:w.name,signal:executionSignal,editorDriver:unityEditor,
-          onEvent:text=>{monitor?.activity();event(run.id,text);},
+          onEvent:text=>{monitor.activity({type:'start',long:true,label:'正在构建 Unity'});monitor.activity();event(run.id,text);},
           approve:(description,active)=>askApproval(run,description,active,'unity-build')
         });
       }
-      let partial='',lastUpdate=0,result,previous='';
+      const buildUnity=async args=>{
+        try { return await unity.invoke(args); }
+        finally { monitor.activity({type:'end'}); monitor.activity(); }
+      };
+      let partial='',lastUpdate=0,result,previous='',checkoutRounds=0;
       const instructions=[];
       do {
         if(codex && previous && threadId) {
@@ -657,25 +688,26 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           }
         }
         result=await runAgent({engine:w.engine,workerId:w.id,cwd,
-          ...(buildTool && w.engine==='codex'?{unityBuild:unity.invoke}:{}),
+          ...(run.workMode==='sparse' && filesAllowed?{checkout}:{}),
+          ...(buildTool && w.engine==='codex'?{unityBuild:buildUnity}:{}),
           model:run.model ?? '',reasoningEffort:run.reasoningEffort ?? '',
           ...connection(w),cliWorkspace:run.cliWorkspace===true,
           prompt:current.filter(Boolean).join('\n\n'),signal:executionSignal,art:run.kind==='art',
-          managedTimeout:!!monitor,onActivity:monitor?.activity,onHealthProbe:monitor?.health,
+          managedTimeout:true,onActivity:monitor.activity,onHealthProbe:monitor.health,onProgress:monitor.activity,
           ...(policy?{geminiSettings:policy.settings,readOnly:!!policy.contextOnly}:{}),
           ...(codex?{inputImages:plan?.files || [...images],terminalSandbox:run.terminalSandbox!==false,onTiming:clock.onTiming}:{}),
           ...(comic?{unattended:true,outputSchema:comicSchema(run.kind),inputImages:inputs.files}:{}),
           recoverFromTranscript:Boolean(task),...roomOptions,threadId,recoveryPrompt,
-          onSteer:fn=>desk.bind(run.id,fn),
+          onSteer:fn=>{monitor.steer(fn);desk.bind(run.id,fn);},
           onDelta:chunk=>{
-            monitor?.activity();
+            if(chunk?.trim()) monitor.activity({type:'text',chunk,label:'正在输出回复'});
             partial=(partial+chunk).slice(-32000);
             if(!executionSignal.aborted && Date.now()-lastUpdate >= 250) {
               patch('runs',run.id,{partialText:partial.split(/<unity-build\s*\/>|<(?:memory|policy|support-request|image-note)>|"imageNotes"\s*:/)[0]});
               lastUpdate=Date.now();
             }
           },
-          onEvent:text=>{monitor?.activity();return event(run.id,text);},
+          onEvent:text=>{monitor.activity({type:'pulse'});return event(run.id,text);},
           onThread:id=>{monitor?.activity();rememberThread(id);},
           approve:desc=>comic || run.roomId?false:askApproval(run,desc,executionSignal)});
         if(codex && (result.threadId || threadId)) {
@@ -703,6 +735,14 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         // Some Gemini versions return a successful result without a new ID.
         // Clear the known-missing ID instead of trying to resume it again.
         if(result.threadId || recovered) rememberThread(result.threadId || null);
+        const requested=run.workMode==='sparse' && filesAllowed && /^<checkout>([\s\S]{1,65536})<\/checkout>$/.exec(result.text?.trim());
+        if(requested) {
+          if(++checkoutRounds>8) throw new Error('签出请求次数过多，请明确文件范围或指定完整工程副本。');
+          try { previous='签出结果 '+JSON.stringify(checkout(JSON.parse(requested[1]))); }
+          catch(err) { previous='签出请求未完成：'+err.message; }
+          partial='';
+          continue;
+        }
         // Compatibility with file-based workers and existing CLI threads that
         // cannot add a new native tool. Only a standalone, argument-free call
         // in the worker's final reply is actionable, never quoted context.
@@ -710,7 +750,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           if(result.unityBuildBlocked) {
             result={...result,text:'当前会话只有只读权限，无法申请 Unity 构建。'};
           } else if(!unity.result) {
-            await unity.invoke({});
+            await buildUnity({});
             executionSignal.throwIfAborted();
             previous='';
             partial='';
@@ -735,8 +775,18 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           if(!result.text?.includes(receipt)) result={...result,text:[receipt,result.text].filter(Boolean).join('\n\n')};
         }
       }
-      monitor?.finish();
-      store.tx(()=>{
+      stopCheckout?.();
+      const mergeAnswers=run.isolated && filesAllowed ? new Map() : null;
+      const commit=()=>store.tx(()=>{
+        // Detect conflicts before processing messages, approvals or task state.
+        // A conflict rolls back this savepoint before we call any model.
+        let artifacts;
+        if(mergeAnswers) {
+          snapshotPhase='交付快照';
+          artifacts=clock.measure('collectMs',()=>store.collect(run,{imagePaths:mergeAnswers.size?[]:result.imagePaths || [],decisions:mergeAnswers}));
+          snapshotPhase=undefined;
+        }
+        monitor?.finish();
         let text=result.text||'';
         if(['chat','work','handoff','room-work'].includes(run.kind)) text=knowledge.learn(w,run,text);
         if(run.kind==='room-work') result={...result,text};
@@ -752,7 +802,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         if(!filesAllowed && ['work','handoff'].includes(run.kind) && !run.support && !run.waitingForReply) writeFileSync(join(cwd,'delivery-'+run.id+'.md'),text,{flag:'wx'});
         if(run.kind==='plan') finishPlan(run,text);
         snapshotPhase='交付快照';
-        const artifacts=clock.measure('collectMs',()=>store.collect(run,{imagePaths:result.imagePaths || [],textFallback:run.kind==='room-work' && (!run.shared || !filesAllowed)?text:undefined}));
+        artifacts??=clock.measure('collectMs',()=>store.collect(run,{imagePaths:result.imagePaths || [],textFallback:run.kind==='room-work' && (!run.shared || !filesAllowed)?text:undefined}));
         snapshotPhase=undefined;
         if(unity?.result) patch('runs',run.id,{unityBuild:unity.result});
         if(annotations.length) imageNotes.record(run,artifacts,annotations);
@@ -772,7 +822,37 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           desk.docs(row('tasks',run.taskId));
         }
       });
+      for(let attempts=0;;) {
+        executionSignal.throwIfAborted();
+        if(run.roomId && row('runs',run.id).superseded) controller.abort();
+        signal.throwIfAborted();
+        try { commit(); break; }
+        catch(err) {
+          if(!mergeAnswers || !err.mergeRequest || attempts>=6) throw err;
+          const {key,input}=err.mergeRequest;
+          let value;
+          for(let retry=0;retry<2 && attempts<6;retry++) {
+            attempts++;
+            try {
+              const reply=await runAgent({engine:w.engine,workerId:w.id,cwd,signal:executionSignal,
+                ...connection(w),...readOnlySettings(w,cwd,run),readOnly:true,terminalSandbox:true,unattended:true,
+                model:run.model || '',reasoningEffort:run.reasoningEffort || '',prompt:mergePrompt(input),
+                ...(nativeSession(w.engine)?{outputSchema:mergeSchema}:{}),
+                managedTimeout:true,approve:()=>false,onThread:()=>{},onEvent:()=>{},onDelta:()=>monitor.activity(),onActivity:monitor.activity});
+              executionSignal.throwIfAborted();
+              value=mergeResult(input,reply.text);
+              break;
+            } catch(failure) {
+              executionSignal.throwIfAborted();
+              if(failure.unconfirmedTurn) throw failure;
+            }
+          }
+          if(value==null) throw err;
+          mergeAnswers.set(key,value);
+        }
+      }
     } catch (err) {
+      stopCheckout?.();
       monitor?.finish();
       desk.bind(run.id,null);
       if(unity) await unity.close();
@@ -784,12 +864,16 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         event(run.id,'未能完全恢复开工前快照：'+recoveryError);
       }
       const unconfirmed=err.unconfirmedTurn || slot.unconfirmed;
+      retainCopy=Boolean(recoveryError || unconfirmed);
       if((slot.transferStop || syncGate(run.projectId)) && (recoveryError || unconfirmed)) unsafeProjects.add(run.projectId);
       const feedback=signal.aborted && !recoveryError && !unconfirmed ?
         {error:slot.transferStop?'因项目交接中断本轮执行，接管后可重试。':slot.pausing?'已暂停，恢复后将从本轮开工前的文件状态继续。':'已停止本轮执行'} :
         failureFeedback(monitor?.failure || err,{recoveryError,unconfirmed,snapshotPhase});
+      if(err.code==='merge-conflict' && !recoveryError && !unconfirmed && !signal.aborted) {
+        Object.assign(feedback,{failureKind:err.code,error:err.message,suggestion:'本轮成果已保留，其他员工的交付未被覆盖。'});
+      }
       const {error,failureKind}=feedback;
-      if(failureKind==='timeout' && !signal.aborted) {
+      if(['timeout','merge-conflict','stalled','loop','network'].includes(failureKind) && !signal.aborted) {
         const files=store.progressFiles({...run,failureKind});
         if(files.length) {
           feedback.progressCount=files.length;
@@ -814,8 +898,16 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       });
     } finally {
       rejectPending(run.id);
+      // A parked Codex process keeps its cwd open on Windows. A later run
+      // resumes the saved thread with its own cwd and cannot reuse this process.
+      if(run.isolated && w.engine==='codex' && threadId) await meetingSessions.releaseThread(threadId);
       if(run.roomId && !['planning','working'].includes(store.get('meetings',run.roomId)?.status)) {
         meetingSessions.releaseRoom(run.roomId);
+      }
+      if(run.isolated && retainCopy) event(run.id,'未确认停止或未能保存阶段文件，请核对 Shared/Run-'+run.id);
+      if(run.isolated && !retainCopy) {
+        try { store.discardCopy(run); }
+        catch(err) { event(run.id,'隔离副本未能清理：'+err.message); }
       }
       live.delete(run.id);
       queueMicrotask(pump);
@@ -921,9 +1013,9 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     }
     const writers=running.filter(v=>!v.adjustment);
     let slots=maxConcurrent-writers.length;
-    if(slots<=0) return;
     const occupied = new Set(writers.map(v=>v.workerId));
-    const busyProjects = new Set([...downloads,...writers.map(v=>v.sharedProject).filter(Boolean)]);
+    const busyProjects = new Set([...downloads,...runningTools.keys()]);
+    const relays=new Set(writers.map(v=>v.relay).filter(Boolean));
     const ready=availability();
     // Never put the already completed worker back in the failure/retry path
     // if building the next PM turn fails. A failed schedule rolls back alone.
@@ -943,23 +1035,38 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       }
     }
     for (const run of store.queuedRuns().filter(r=>!r.adjustment).sort((a,b)=>a.queueOrder-b.queueOrder)) {
-      if(!canDispatch(run) || (!run.directMember && blockedReason(row('projects',run.projectId),ready))) continue;
-      if (!slots) break;
-      // Keep FIFO order for both the employee and the shared project, even
-      // when an earlier step is waiting for one of those workspaces.
-      const busy=occupied.has(run.workerId) || (run.shared && busyProjects.has(run.projectId));
-      occupied.add(run.workerId);
-      if (run.shared) busyProjects.add(run.projectId);
-      if (busy) continue;
+      const wait=reason=>{
+        if(run.queueReason!==reason) patch('runs',run.id,{queueReason:reason});
+      };
+      // A frozen or remote project must not acquire local record changes.
+      if(!canDispatch(run)) continue;
+      const blocked=!run.directMember && blockedReason(row('projects',run.projectId),ready);
+      if(blocked) { wait(blocked); continue; }
+      // Explicit shared handoffs in a legacy order edit the same document
+      // in sequence. A blocked step never reserves its employee or a slot.
+      const relay=run.itemId && run.taskId && !run.roomId &&
+        row('tasks',run.taskId).items.some(i=>i.id===run.itemId && i.kind==='shared') ? run.taskId : null;
+      if(relay && relays.has(relay)) { wait('等待前一项共享接力完成'); continue; }
+      if(relay) relays.add(relay);
+      if(occupied.has(run.workerId)) { wait('等待'+row('workers',run.workerId).name+'完成当前工作'); continue; }
+      if(run.shared && busyProjects.has(run.projectId)) {
+        wait(downloads.has(run.projectId)?'等待工程下载结束':'等待项目工具运行结束');
+        continue;
+      }
       if(run.roomId) {
         const room=row('meetings',run.roomId);
         // A successor on a different desk does not share the outgoing
         // worker's queue. Wait for the latter's rollback transaction too.
-        if(room.adjustmentId || room.stoppingIds?.includes(run.replaces)) continue;
+        if(room.adjustmentId || room.stoppingIds?.includes(run.replaces)) {
+          wait(room.adjustmentId?'等待分工调整完成':'等待原分工停止');
+          continue;
+        }
       }
+      if(slots<=0) { wait('等待工作站并发名额'); continue; }
       slots--;
+      occupied.add(run.workerId);
       const controller = new AbortController();
-      live.set(run.id,{controller,projectId:run.projectId,workerId:run.workerId,sharedProject:run.shared && run.projectId});
+      live.set(run.id,{controller,projectId:run.projectId,workerId:run.workerId,relay});
       void execute(run,controller);
     }
   }
@@ -1021,11 +1128,14 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     const inputIds=[...new Set([...(room.inputIds||[]),...entries.flatMap(e=>e.artifactIds)])]
       .filter(id=>{const a=store.get('artifacts',id);return a?.projectId===projectId&&!a.deleted;});
     const memberIds=[...new Set([w.id,...room.workerIds])].filter(id=>id!==row('projects',projectId).pmId && workers(projectId).some(x=>x.id===id));
-    patch('tasks',room.taskId,{status:'waiting',archivedAt:null,title});
+    if(linked) rooms.preserveAcceptance(linked);
+    const previous=row('tasks',room.taskId).deliveries || t?.deliveries;
+    patch('tasks',room.taskId,{status:'waiting',archivedAt:null,title,deliveries:previous});
     if(t) patch('tasks',t.id,{convertedRoomId:room.id});
     return patch('meetings',room.id,{...(t?{originTaskId:t.id}:{originWorkerId:w.id}),title,
       treeKey:linked?.id || (t?'desk-'+t.id:'chat-'+w.id),entries:history,inputIds,memberIds,parentId:null,assistance:false,requesterId:null,
-      threads:{},revision:room.revision+1,status:'clarify',activeRunIds:[],coordinationError:null});
+      threads:{},revision:room.revision+1,status:'clarify',activeRunIds:[],coordinationError:null,
+      reopened:t?.status==='completed',resultArtifactIds:[],candidateIds:room.resultArtifactIds || []});
   }
   function act(data,decision) {
     verifyAvailability(data);
@@ -1045,7 +1155,21 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         patch('meetings',room.id,{title,titleRevision:version+1});
         return {id:room.id,title,titleRevision:version+1};
       }
-      case 'task.tree': return editTaskTree(row('projects',data.projectId),data,store,invalid);
+      case 'task.tree': {
+        const result=editTaskTree(row('projects',data.projectId),data,store,invalid);
+        if(!result.restored) return result;
+        // Reopen in the same transaction as the tree update. A restored
+        // in-flight, paused or unaccepted task must not be dispatched again.
+        const room=store.rows('meetings').find(m=>m.projectId===data.projectId && (m.treeKey||m.id)===data.key);
+        if(room?.mode==='collaboration' && room.status==='completed' && !room.parentId) {
+          result.meetingId=rooms.reopen(room.id,room.revision).id;
+        } else if(!room && data.key.startsWith('desk-')) {
+          const task=row('tasks',data.key.slice(5));
+          if(task.projectId===data.projectId && task.workflow==='direct' && task.status==='completed')
+            result.meetingId=importHistory({taskId:task.id}).id;
+        }
+        return result;
+      }
       case 'task.importHistory': return importHistory(data);
       case 'task.members': return rooms.setMembers(data.meetingId,data.revision,data.memberIds,data.stopId);
       case 'task.reopen': return rooms.reopen(data.meetingId,data.revision);
@@ -1115,7 +1239,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           queueMicrotask(pump);
         }
         return patch('workers',w.id,{engine,...settings,...(changed?{
-          threadId:null,cliWorkspace:undefined,timeBudget:undefined,terminalSandbox:undefined,
+          threadId:null,cliWorkspace:undefined,timeBudget:undefined,limitMinutes:undefined,terminalSandbox:undefined,
           executionMode:undefined,toolProfile:undefined,allowedCommands:undefined
         }:{}),...policy});
       }
@@ -1159,7 +1283,10 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         if(task.status!=='review') throw new InputError('所有员工完成后可以验收',409);
         const latest=new Map();
         for(const a of store.rows('artifacts')) if(a.taskId===task.id) latest.set((a.shared?'Shared':a.workerId)+'/'+a.name,a);
-        for(const a of latest.values()) if(!a.deleted) store.adopt(a.id);
+        const artifactIds=[];
+        for(const a of latest.values()) if(!a.deleted) artifactIds.push(store.adopt(a.id).id);
+        const report=store.rows('messages').findLast(m=>m.taskId===task.id && m.role==='assistant');
+        store.recordDelivery(task.id,{artifactIds,reportEntryId:report?.id});
         const accepted=patch('tasks',task.id,{status:'completed',archivedAt:row('projects',task.projectId).settings.autoArchive?new Date().toISOString():null});
         desk.docs(accepted);
         return accepted;
@@ -1279,7 +1406,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       case 'artifact.restore': {
         const a=row('artifacts',data.artifactId);
         const runs=store.rows('runs');
-        if(a.shared && downloads.has(a.projectId)) throw new InputError('请等工程下载结束后恢复',409);
+        if(a.shared && (downloads.has(a.projectId) || runningTools.has(a.projectId))) throw new InputError('请等工程下载或工具运行结束后恢复',409);
         if(a.shared && runs.some(r=>r.shared && r.projectId===a.projectId && active.has(r.status))) throw new InputError('请等共享工程的任务结束后恢复',409);
         if(runs.some(r=>r.workerId===a.workerId && active.has(r.status))) throw new InputError('请等该员工完成当前任务后恢复',409);
         store.restore(a.id);
@@ -1348,9 +1475,27 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   queueMicrotask(pump);
   return {
     syncActivity,hasDrainQueue,stopProject,wakeProject,
+    async runProjectTool(projectId,signal,execute) {
+      row('projects',projectId);
+      requireWritable({projectId});
+      if(closing || unsafeProjects.has(projectId) || downloads.has(projectId) || runningTools.has(projectId) ||
+          store.rows('runs').some(r=>r.projectId===projectId && r.shared && active.has(r.status))) {
+        throw new InputError('当前工程不可写或正在使用，请稍后重试。',409);
+      }
+      const controller=new AbortController();
+      runningTools.set(projectId,controller);
+      try {
+        const combined=AbortSignal.any([controller.signal,signal]);
+        combined.throwIfAborted();
+        return await execute(combined);
+      } finally {
+        runningTools.delete(projectId);
+        queueMicrotask(pump);
+      }
+    },
     async downloadWorkspace(projectId,send) {
       const project=row('projects',projectId);
-      if(downloads.has(projectId) || store.rows('runs').some(r=>r.projectId===projectId && r.shared && active.has(r.status))) {
+      if(downloads.has(projectId) || runningTools.has(projectId) || store.rows('runs').some(r=>r.projectId===projectId && r.shared && active.has(r.status))) {
         throw new InputError('共享工作区正在使用，请稍后再下载工程。',409);
       }
       // The archive streams live files. Defer new writers and restores until
@@ -1408,6 +1553,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         else if (name==='events') state.events=store.recentEvents();
         else state[name]=store.rows(name);
       }
+      if(state.runs) state.runs=state.runs.map(({shelf,opened,merged,resolutions,workMode,isolated,versionSource,versionNote,...r})=>r);
       let staffing=state;
       if (desktop) {
         state.reused=reused;
@@ -1423,15 +1569,16 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       state.workers = state.workers.map(w=>({...w,dismissBlockedReason:dismissBlockedReason(w,staffing),
         ...(isApi(w.engine) ? {deepseek:deepseek.describe(w.id,ready,w.engine)} : {})}));
       state.projects=state.projects.map(p=>({...p,blockedReason:blockedReason(p,ready)}));
-      return {...state,...knowledge.state(),capabilities:{taskTree:true,taskRename:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
+      return {...state,...knowledge.state(),capabilities:{defaultMaxWaves,smartMonitor:true,deliveryHistory:true,taskTree:true,taskRename:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
         projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults(),
         providers:providerCatalog(deepSeekDefaults().baseUrl)};
     },
     shutdown() {
       closing=true;
+      for(const controller of runningTools.values()) controller.abort();
       meetingSessions.shutdown();
       for(const [id,v] of live) { v.controller.abort(); rejectPending(id); }
     },
-    idle:()=>!live.size && !meetingSessions.draining
+    idle:()=>!live.size && !runningTools.size && !meetingSessions.draining
   };
 }

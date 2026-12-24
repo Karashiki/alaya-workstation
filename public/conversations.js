@@ -242,7 +242,7 @@ const conversations = (() => {
     const topic=byTask.get(w.focusId);
     const workspaceHint=!canEditProject(w)
       ? '正式任务的文字交付由工作站代存到 <code>Shared/Workspace</code>。'
-      : '正式任务在 <code>Shared/Workspace</code> 中依次执行。日常沟通使用个人工位。';
+      : '正式任务在独立副本中执行，完成后合入 <code>Shared/Workspace</code>。日常沟通使用个人工位。';
     const hintLine=stale?'目标任务状态已改变，请重新选择。':
       hint.mode==='collaborate'?'PM 负责协调，原员工仍负责交付':hint.taskId?'将补充当前所选任务':
       route==='new' && pm?'由 PM 拆解任务并协调分工':route==='chat'?'仅作日常交流':
@@ -368,7 +368,9 @@ const conversations = (() => {
     const daily=oldItem('chat-'+w.id);
     const history=ctx.messages.some(m=>!m.taskId)?button('meeting-open','查看历史对话',daily.id,'small quiet'):'';
     const records=tasks.map(t=>button('task-open',t.title+' · '+(statusText[t.status]||t.status),t.id,'mini-row')).join('');
-    update(view.entries,approvals+section('参与的任务',records||empty('暂无任务'))+history);
+    const latest=ctx.runs.findLast(r=>!r.superseded && !r.retriedBy && r.endedAt);
+    const issue=latest && failedRun(latest)?section('最近一次执行',runFeedback(latest)+progressLinks(latest)):'';
+    update(view.entries,approvals+issue+section('参与的任务',records||empty('暂无任务'))+history);
     view.rows=[];
   }
   function page(start,end,bottom=false) {
@@ -418,7 +420,7 @@ const conversations = (() => {
     const t=ctx.byTask.get(r.taskId);
     const event=list('events').findLast(v=>v.runId===r.id);
     return `<div class="entry"><div class="line">
-      <small>${index?String(index).padStart(2,'0')+' · ':''}${r.source==='pm'||r.roomId?'PM':'用户'} · ${e(timeOf(r.createdAt))}${r.shared?' · 共享工程':''}</small>${tag(r)}</div>
+      <small>${index?String(index).padStart(2,'0')+' · ':''}${r.source==='pm'||r.roomId?'PM':'用户'} · ${e(timeOf(r.createdAt))}${r.shared?' · 共享工程':''}${r.status==='queued' && r.queueReason?' · '+e(r.queueReason):''}</small>${tag(r)}</div>
       <strong>${e(short(runTitle(r,ctx),100))}</strong>
       ${runActivity(r)}
       ${event?`<p class="cv-meta">${e(short(event.text,90))}</p>`:''}

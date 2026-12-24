@@ -84,6 +84,13 @@ try {
   assert.equal(await mode.inputValue(),'auto');
   assert.match(await dialog.locator('#execution-hint').textContent(),/按需提供目录清单/);
   assert.equal(await budget.inputValue(),'auto');
+  assert.ok(await field('unlimitedTime').isChecked());
+  await field('unlimitedTime').uncheck();
+  await field('limitMinutes').fill('75');
+  await budget.selectOption('fixed');
+  assert.equal(await field('limitMinutes').inputValue(),'75');
+  await budget.selectOption('auto');
+  await field('unlimitedTime').check();
   assert.ok(await commands.isHidden());
   await budget.selectOption('standard');
   const {pm}=await save('project.create');
@@ -98,7 +105,7 @@ try {
   await field('provider').selectOption('deepseek');
   await engine.selectOption('deepseek');
   assert.equal(await sandbox.count(),0);
-  assert.equal(await budget.count(),0);
+  assert.equal(await budget.inputValue(),'auto');
   assert.equal(await mode.count(),0);
   await field('provider').selectOption('google');
   await engine.selectOption('gemini');
@@ -114,7 +121,8 @@ try {
   await submit.click();
   await dialog.locator('.form-error').filter({hasText:'最多允许指定 12 条命令'}).waitFor();
   await commands.fill('npm test\n\n node --test ');
-  await budget.selectOption('long');
+  await field('unlimitedTime').uncheck();
+  await field('limitMinutes').fill('75');
   await widths();
   const saved=await save('worker.create');
   assert.equal(saved.terminalSandbox,false);
@@ -127,7 +135,8 @@ try {
   assert.equal(await page.locator('.worker-profile .sandbox-off').textContent(),'关闭');
   assert.equal(tester.toolProfile,'testing');
   assert.equal(tester.executionMode,'strict');
-  assert.equal(tester.timeBudget,'long');
+  assert.equal(tester.timeBudget,'smart-limit');
+  assert.equal(tester.limitMinutes,75);
   await click('worker-configure');
   assert.equal(await sandbox.isChecked(),false);
   assert.equal(await mode.inputValue(),'strict');
@@ -179,6 +188,7 @@ try {
 
   await click('worker-new');
   await name.fill('开发员');
+  await field('provider').selectOption('openai');
   await engine.selectOption('codex');
   assert.ok(await sandbox.isChecked());
   await sandbox.uncheck();
@@ -187,7 +197,7 @@ try {
   assert.equal(await profile.count(),0);
   assert.equal(await mode.count(),0);
   await widths();
-  await budget.selectOption('standard');
+  assert.ok(await field('unlimitedTime').isChecked());
   const created=await save('worker.create');
   assert.equal(created.terminalSandbox,false);
   assert.ok(!('executionMode' in created));
@@ -203,11 +213,14 @@ try {
   assert.equal(app.store.get('workers',developer.id).terminalSandbox,true);
   assert.equal(await page.locator('.worker-profile .sandbox-off').count(),0);
   await nav('meetings');
+  await click('member-picker');
+  for(const worker of ['验证员','开发员']) await dialog.locator('.member-choices label').filter({hasText:worker}).click();
+  await submit.click();
   await page.fill('#room-text','开发并测试');
   await page.locator('.room-composer [type=submit]').click();
   const testing=steps.filter({hasText:'验证员'}), building=steps.filter({hasText:'开发员'});
-  await testing.locator('.run-activity').filter({hasText:'60 分钟'}).waitFor();
-  await building.locator('.run-activity').filter({hasText:'30 分钟'}).waitFor();
+  await testing.locator('.run-activity').filter({hasText:'75 分钟'}).waitFor();
+  await building.locator('.run-activity').filter({hasText:'不设总时限'}).waitFor();
   const runId=await testing.getAttribute('data-run');
   // The monitor has separate simulated-clock tests. Keep the browser fixture
   // deterministic by advancing just this temporary status for its UI check.

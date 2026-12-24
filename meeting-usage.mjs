@@ -60,7 +60,7 @@ function prepare({room,project,workers,runs,now},warnings) {
     const home=w?.workspace || (project.workspace && w?.employeeNo && join(project.workspace,'Employees',w.employeeNo));
     const start=Date.parse(r.startedAt);
     const end=r.endedAt?Math.min(Date.parse(r.endedAt),now):now;
-    const directory=r.shared ? project.workspace && join(project.workspace,'Shared','Workspace') : home && join(home,'Workspace');
+    const directory=r.shared ? project.workspace && join(project.workspace,'Shared',r.isolated?'Run-'+r.id:'Workspace') : home && join(home,'Workspace');
     const workspace=engine==='codex' && w && directory && start<=end ? normalize(directory) : null;
     const records=[];
     if(engine!=='codex') {
@@ -71,7 +71,8 @@ function prepare({room,project,workers,runs,now},warnings) {
       } else if(engine!=='gemini') run.warnings.push('此工位未提供可用的模型用量，未计入合计');
     }
     const thread=r.adjustment?r.assessmentThread:(engine==='gemini' ? r.geminiThreadId : r.codexThreadId) || room.threads?.[key];
-    return {run,workspace,start,end,thread,prompt:r.prompt,turns:[],records};
+    const sharedRoot=r.isolated && r.shared && workspace ? normalize(join(project.workspace,'Shared')) : null;
+    return {run,workspace,sharedRoot,start,end,thread,prompt:r.prompt,turns:[],records};
   });
 }
 
@@ -163,7 +164,10 @@ async function inspect(path,ctx) {
       if(!meta) {
         if(type!=='session_meta' || !validId(p?.id) || typeof p.cwd!=='string') return;
         const cwd=normalize(p.cwd);
-        owners=eligible.filter(x=>x.workspace===cwd);
+        // A resumed rollout keeps the first turn's cwd in session_meta.
+        // Accept another copy only for this same project and native thread.
+        owners=eligible.filter(x=>x.workspace===cwd || (x.sharedRoot && x.thread===p.id &&
+          normalize(join(cwd,'..'))===x.sharedRoot && /[\\/](workspace|run-[\w-]+)$/i.test(cwd)));
         if(!owners.length) return;
         meta=p;
         if(p.source?.subagent || p.parent_thread_id || p.agent_role || p.agent_path) {

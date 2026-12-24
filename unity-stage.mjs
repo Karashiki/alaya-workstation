@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const inputs=['Assets','Packages','ProjectSettings'];
 const versionFile='ProjectSettings/ProjectVersion.txt';
@@ -72,7 +73,7 @@ function editorVersion(text) {
 // Share the same sorted traversal for staging, approval verification and
 // publishing. Never follow links or feed the digest bytes other than those
 // copied. Length-framed file contents also distinguish empty directories.
-async function transfer(from,to,signal,{project=false,verify=false,pending}={}) {
+async function transfer(from,to,signal,{project=false,verify=false,pending,trace}={}) {
   const digest=project?createHash('sha256'):null;
   const buffer=Buffer.allocUnsafe(512*1024);
   let fileCount=0,version;
@@ -121,6 +122,7 @@ async function transfer(from,to,signal,{project=false,verify=false,pending}={}) 
   }
   async function visit(source,target,relative,top=false) {
     signal?.throwIfAborted();
+    if(trace) trace.source=source;
     const info=await checked(source,top);
     const dir=info.isDirectory();
     digest?.update(JSON.stringify([relative,dir?'dir':String(info.size)])+'\n');
@@ -204,7 +206,14 @@ async function checkPending(pending,signal) {
   }
 }
 
-export async function publishUnityBuild(workspace,outputDir,signal) {
+// Retry only operations that either succeeded or made no change. Recheck
+// identities and the entire batch before every atomic publication attempt.
+const transient=new Set(['EBUSY','EPERM','EACCES','ETXTBSY']);
+const pauses=[150,350,750,1500,2500];
+export async function publishUnityBuild(workspace,outputDir,signal,onEvent=()=>{}) {
+  let phase='校验发布路径',attempt=1,final;
+  const progress=message=>{phase=message;onEvent(message);};
+  const trace={};
   const pending=new Map();
   const created=[];
   async function folder(parent,name) {
@@ -213,6 +222,7 @@ export async function publishUnityBuild(workspace,outputDir,signal) {
     let made=false;
     try { await mkdir(filename); made=true; }
     catch(error) { if(error.code!=='EEXIST') throw error; }
+    trace.target=filename;
     const dir=await directory(filename);
     if(made) created.push(dir);
     return dir;
@@ -223,23 +233,56 @@ export async function publishUnityBuild(workspace,outputDir,signal) {
     if(within(output.name,work.name) || within(work.name,output.name)) fail(unsafe);
     // Use the same filesystem as the final destination. The workspace's
     // temporary area stays out of normal deliveries until the atomic rename.
+    progress('创建 .alaya-tmp 发布暂存目录');
     const temp=await ownedTemp(await folder(work,'.alaya-tmp'));
     pending.set(temp.name,temp.info);
-    await transfer(output,temp,signal,{pending});
+    progress('复制 Unity 构建文件');
+    trace.target=temp.name;
+    await transfer(output,temp,signal,{pending,trace});
+    trace.source=undefined;
+    progress('准备交付目录 Builds/Windows-x64');
     const builds=await folder(work,'Builds');
     const destination=await folder(builds,'Windows-x64');
     const batch=new Date().toISOString().replace(/[:.]/g,'-')+'-'+randomUUID();
-    const final=path.join(destination.name,batch);
-    await checkPending(pending,signal);
-    await checkDir(destination);
-    try { await lstat(final); fail('构建批次已存在。'); }
-    catch(error) { if(error.code!=='ENOENT') throw error; }
-    signal?.throwIfAborted();
-    await rename(temp.name,final);
+    final=path.join(destination.name,batch);
+    for(;;attempt++) {
+      progress('核验发布副本');
+      await checkPending(pending,signal);
+      await checkDir(builds);
+      await checkDir(destination);
+      try { await lstat(final); fail('构建批次已存在。'); }
+      catch(error) { if(error.code!=='ENOENT') throw error; }
+      signal?.throwIfAborted();
+      progress('将暂存目录移入 Builds/Windows-x64');
+      try { await rename(temp.name,final); break; }
+      catch(error) {
+        if(!transient.has(error.code) || attempt>pauses.length) throw error;
+        onEvent('发布目录暂时不可用（'+error.code+'），正在重试 '+attempt+'/'+pauses.length);
+        await delay(pauses[attempt-1],undefined,{signal});
+      }
+    }
     pending.clear();
     return 'Builds/Windows-x64/'+batch;
   } catch(error) {
-    report(error,signal,'无法发布 Unity 构建，请检查交付目录和可用空间。');
+    signal?.throwIfAborted();
+    const code=error.code || (error instanceof UnityStageError?'VALIDATION':'UNKNOWN');
+    const hint=error instanceof UnityStageError?error.message:
+      ({ENOSPC:'磁盘空间不足',ENOENT:'文件或目录不存在',ENOTDIR:'路径被同名文件占用',
+        EEXIST:'目标已存在',ENAMETOOLONG:'文件路径过长',EMFILE:'打开的文件过多',EIO:'磁盘读写错误',
+        EROFS:'目标为只读'})[code] || (transient.has(code)?'请检查文件占用及目录访问权限':'请检查交付目录及文件状态');
+    // The tool frame may lack workspace read permission. Keep file names
+    // and machine paths out of the response, and only log relative paths locally.
+    const relative=name=>{
+      if(typeof name!=='string' || !path.isAbsolute(name)) return;
+      for(const [base,label] of [[workspace,'Workspace'],[outputDir,'Player']]) {
+        if(within(base,name)) return label+'/'+path.relative(base,name).split(path.sep).join('/');
+      }
+    };
+    const failure=new UnityStageError('无法发布 Unity 构建 · '+phase+'（'+[error.syscall,code].filter(Boolean).join(' ')+
+      (attempt>1?'，已尝试 '+attempt+' 次':'')+'）。'+hint);
+    failure.diagnostic={phase,code,syscall:error.syscall,errno:error.errno,attempt,
+      path:relative(error.path || trace.source),destination:relative(error.dest || final || trace.target),entries:pending.size,hint};
+    throw failure;
   } finally {
     // The workspace is writable by others. Roll back only files and directories
     // we created, never an arbitrary subtree that appeared during publication.

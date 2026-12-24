@@ -15,7 +15,7 @@ function fixture(t) {
     assert.equal(realpathSync.native(root), root);
     rmSync(root, { recursive: true, force: true });
   });
-  for (const file of ['reset.mjs', 'store.mjs', 'lifecycle.mjs', '恢复初始化.bat']) {
+  for (const file of ['reset.mjs', 'store.mjs', 'versions.mjs', 'lifecycle.mjs', '恢复初始化.bat']) {
     copyFileSync(new URL('../' + file, import.meta.url), join(root, file));
   }
   const env = { ...process.env };

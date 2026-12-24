@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {createServer} from 'node:net';
 import {
   copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync
@@ -60,6 +61,12 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
   const project=store.createProject('原项目');
   const queued=store.add('runs',{projectId:project.id,status:'queued'});
   store.close();
+  // Simulate an existing installation from before local tool grants.
+  function changeFixture(sql) {
+    const sqlite=new DatabaseSync(join(dataDir,'studio.sqlite'));
+    try { sqlite.exec(sql); } finally { sqlite.close(); }
+  }
+  changeFixture('DROP TABLE local_tool_permissions');
   mkdirSync(join(dataDir,'GitSync'));
   writeFileSync(join(dataDir,'GitSync','bindings.json'),JSON.stringify({projects:[
     {projectId:project.id,holdQueue:true,last:{data:{projectId:project.id}}}
@@ -77,6 +84,7 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
       'public/alaya.png':Buffer.from([137,80,78,71,next?2:1]),
       'server.mjs':next && badHealth?server.replace('pid:process.pid,version','pid:process.pid,version:"wrong"'):server,
       'lifecycle.mjs':read(join(home,'lifecycle.mjs')), 'store.mjs':read(join(home,'store.mjs')),
+      'versions.mjs':read(join(home,'versions.mjs')),
       'studio.mjs':'export const createStudio=store=>({shutdown(){},state:()=>({projects:store.rows("projects"),workers:[],meetings:[]})});',
       'unity-editor.mjs':'','unity-stage.mjs':'',
       'version.mjs':'export const DATA_VERSION='+(next?nextFormat:1)+';',
@@ -118,11 +126,11 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
     stop();
     return receiptData;
   }
-  return {run,root,dataDir,bundle,project,queued};
+  return {run,root,dataDir,bundle,project,queued,changeFixture};
 }
 
 test('独立更新进程支持外部数据、冻结排队和原址回退，保留升级后的项目进度',async t=>{
-  const {run,root,dataDir,project,queued}=await fixture(t);
+  const {run,root,dataDir,project,queued,changeFixture}=await fixture(t);
   const receipt=await run();
   assert.equal(read(join(root,'public/index.html')),'new UI');
   assert.equal(readFileSync(join(root,'public/alaya.ico')).at(-1),1);
@@ -138,6 +146,9 @@ test('独立更新进程支持外部数据、冻结排队和原址回退，保�
   db.patch('projects',project.id,{name:'升级后更改'});
   db.close();
   assert.match((await run({...receipt,backupSha256:'0'.repeat(64)},false)).error,/清单已变更/);
+  changeFixture('CREATE TABLE unrelated_change (id INTEGER)');
+  assert.match((await run(receipt,false)).error,/数据库结构/);
+  changeFixture('DROP TABLE unrelated_change');
   const rollback=await run(receipt);
   assert.ok(existsSync(join(rollback.backupDir,'studio.sqlite')));
   assert.equal(read(join(root,'public/index.html')),'old UI');

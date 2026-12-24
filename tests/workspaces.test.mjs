@@ -12,6 +12,11 @@ const job={name:'小周',role:'编写说明文档',engine:'codex'};
 const read=file=>readFileSync(file,'utf8');
 const link=(target,path)=>symlinkSync(target,path,process.platform==='win32'?'junction':'dir');
 const sharedDir=p=>join(p.workspace,'Shared','Workspace');
+function published(cwd) {
+  if(!/[\\/]Shared[\\/]Run-[\w-]+$/.test(cwd)) return cwd;
+  assert.ok(!existsSync(cwd),'已完成的副本应清理');
+  return join(cwd,'..','Workspace');
+}
 
 async function fixture(t,agent) {
   const root=realpathSync.native(mkdtempSync(join(tmpdir(),'alaya-workspaces-')));
@@ -65,6 +70,214 @@ async function fixture(t,agent) {
   return {root,dataDir,projectsRoot,external,calls,opened,restart,act,project,hire,state,finish,workspaceZip,get base(){return base;},
     get store(){return app.store;},get studio(){return app.studio;}};
 }
+
+test('员工收到制作规范，在工位交付的工具自动注册',async t=>{
+  const app=await fixture(t,async({cwd})=>{
+    mkdirSync(join(cwd,'ProjectTools'));
+    writeFileSync(join(cwd,'ProjectTools','count.html'),
+      '<!-- alaya-tool {"name":"字数","icon":"文","description":"统计字数"} -->\n<body>统计</body>');
+    return {text:'已制作'};
+  });
+  const p=await app.project(),worker=await app.hire(p);
+  const run=await app.act('chat.send',{workerId:worker.id,mode:'new',text:'制作字数统计项目工具，加入工具面板'});
+  await app.finish(run.id);
+  assert.match(app.calls[0].prompt,/ProjectTools\/.*alaya-tool/);
+  const {tools}=await (await fetch(app.base+'/api/projects/'+p.id+'/tools')).json();
+  assert.equal(tools[0].owner,worker.id);
+  assert.equal(tools[0].workspace,false);
+  assert.equal(app.calls.length,1);
+});
+
+test('项目工具按项目动态发现、隔离运行、更新和下架，不调用员工',async t=>{
+  const app=await fixture(t),p=await app.project(),other=await app.project();
+  const root=id=>app.base+'/api/projects/'+id+'/tools';
+  const list=async id=>(await fetch(root(id))).json();
+  assert.deepEqual((await list(p.id)).tools,[]);
+  const dir=join(sharedDir(p),'ProjectTools');
+  mkdirSync(dir);
+  const file=join(dir,'inspect.html');
+  const html='<!-- alaya-tool {"name":"检查","icon":"🔍","description":"检查内容","workspace":true} -->\n<p>测试</p>';
+  writeFileSync(file,html);
+  writeFileSync(join(dir,'bad.html'),'invalid');
+  const worker=app.store.get('workers',p.pmId);
+  const personal=join(worker.workspace,'Workspace','ProjectTools');
+  mkdirSync(personal);
+  writeFileSync(join(personal,'inspect.html'),html);
+  const {tools,errors}=await list(p.id);
+  assert.equal(tools.length,2);
+  assert.equal(errors.length,1);
+  assert.equal(tools[0].name,'检查');
+  assert.deepEqual((await list(other.id)).tools,[]);
+  assert.equal((await fetch(root(other.id)+'/'+worker.id+'/inspect.html')).status,404);
+  const url=root(p.id)+'/shared/inspect.html';
+  const {version}=await (await fetch(url)).json();
+  const run=url+'?version='+version;
+  const frame=await fetch(run);
+  assert.match(frame.headers.get('Content-Security-Policy'),/sandbox allow-scripts allow-downloads;/);
+  assert.match(await frame.text(),/window.alaya/);
+  writeFileSync(file,html+'v2');
+  assert.equal((await fetch(run)).status,409);
+  renameSync(file,file+'.off');
+  assert.equal((await list(p.id)).tools.length,1);
+  assert.equal((await fetch(run)).status,404);
+  assert.equal(app.calls.length,0);
+});
+
+test('项目工具显示声明错误，按会话隔离构建与一次性压缩下载',async t=>{
+  const app=await fixture(t),p=await app.project(),root=sharedDir(p);
+  mkdirSync(join(root,'ProjectTools'));
+  const file=join(root,'ProjectTools','sample.html');
+  const base=app.base+'/api/projects/'+p.id+'/tools',url=base+'/shared/sample.html';
+  for(const [value,re] of [['{bad}',/JSON/],['{"name":"'+'x'.repeat(2050)+'"}',/2048/],
+      ['{"name":"a","icon":"b","description":"c","unityBuild":1}',/unityBuild/]]) {
+    writeFileSync(file,'<!-- alaya-tool '+value+' -->');
+    assert.match((await (await fetch(base)).json()).errors[0],re);
+  }
+  writeFileSync(file,'<!-- alaya-tool {"name":"a","icon":"b","description":"c","unityBuild":true,"downloadZip":true} -->');
+  const {version}=await (await fetch(url)).json();
+  const post=(action,target='',key='')=>fetch(url+'?target='+encodeURIComponent(target),{method:'POST',headers:{
+    Origin:app.base,'Sec-Fetch-Site':'same-origin','X-Tool-Action':action,'X-Tool-Grant':key,'X-Tool-Version':version}});
+  const open=async()=>(await (await post('approve')).json()).key;
+  const key=await open(),other=await open();
+  const {taskId}=await (await post('build','',key)).json();
+  assert.ok(taskId);
+  assert.equal((await post('status',taskId,other)).status,404);
+  let state;
+  for(let i=0;i<100;i++) {
+    state=await (await post('status',taskId,key)).json();
+    if(state.status!=='running') break;
+    await delay(20);
+  }
+  assert.equal(state.status,'failed');
+  assert.ok(state.error);
+  for(const path of ['','..','../ProjectTools','C:/Windows']) assert.equal((await post('zip',path,key)).status,400);
+  mkdirSync(join(root,'Reports'));
+  writeFileSync(join(root,'Reports','report.txt'),'contents');
+  writeFileSync(join(root,'Reports','.env'),'private');
+  const {ticket}=await (await post('zip','Reports',key)).json();
+  const get=()=>fetch(url+'?download='+ticket,{headers:{'Sec-Fetch-Site':'same-origin'}});
+  const bytes=Buffer.from(await (await get()).arrayBuffer());
+  assert.ok(bytes.includes('report.txt'));
+  assert.ok(!bytes.includes('.env'));
+  assert.equal((await get()).status,403);
+  assert.equal(app.calls.length,0);
+});
+
+test('本地工具只执行已授权版本声明的命令和写入，拒绝跨项目、跨站和危险路径',async t=>{
+  const app=await fixture(t),p=await app.project(),other=await app.project();
+  const dir=join(sharedDir(p),'ProjectTools');
+  mkdirSync(dir);
+  const file=join(dir,'verify.html');
+  const meta={name:'检查',description:'检查文件',icon:'文',writes:['out/文件.txt'],
+    commands:[{id:'check',program:process.execPath,args:['-e',"console.log(require('fs').readFileSync('out/文件.txt','utf8'))"]}]};
+  const source='<!-- alaya-tool '+JSON.stringify(meta)+' -->\n<body>检查</body>';
+  writeFileSync(file,source);
+  const url=app.base+'/api/projects/'+p.id+'/tools/shared/verify.html';
+  const {version}=await (await fetch(url)).json();
+  let token='';
+  function post(action,target='',body,headers={},endpoint=url) {
+    return fetch(endpoint+'?target='+encodeURIComponent(target),{method:'POST',body,headers:{
+      Origin:app.base,'Sec-Fetch-Site':'same-origin','X-Tool-Action':action,'X-Tool-Grant':token,
+      'X-Tool-Version':version,...headers}});
+  }
+  assert.equal((await post('run','check')).status,403);
+  assert.equal((await post('approve','',undefined,{Origin:'null'})).status,403);
+  assert.equal((await post('approve','',undefined,{'X-Tool-Version':'old'})).status,409);
+  token=(await (await post('approve')).json()).key;
+  assert.ok(token);
+  for(const method of ['build','status','zip']) assert.equal((await post(method)).status,403);
+  assert.equal((await post('write','out/文件.txt','x',{},url.replace(p.id,other.id))).status,403);
+  assert.equal((await post('write','../test.txt','x')).status,403);
+  assert.equal((await post('run','other')).status,403);
+  assert.equal((await post('write','out/文件.txt','初始')).status,200);
+  assert.equal((await post('write','out/文件.txt','完成')).status,200);
+  const result=await (await post('run','check')).json();
+  assert.equal(result.code,0);
+  assert.equal(result.stdout.trim(),'完成');
+  writeFileSync(file,source+' changed');
+  assert.equal((await post('write','out/文件.txt','changed')).status,409);
+  assert.equal(read(join(sharedDir(p),'out','文件.txt')),'完成');
+  writeFileSync(file,source);
+  assert.equal((await post('close')).status,200);
+  assert.equal((await post('run','check')).status,403);
+  for(const name of ['../x','/x','.git/config','.env','ProjectTools/edit.html','a\\b','file.txt:stream']) {
+    writeFileSync(file,'<!-- alaya-tool '+JSON.stringify({...meta,writes:[name]})+' -->');
+    assert.equal((await fetch(url)).status,404,name);
+  }
+  assert.equal(app.calls.length,0);
+});
+
+test('工具永久授权按项目保存，重启后复用，变更权限或代码失效，撤销同时关闭活动授权',async t=>{
+  const app=await fixture(t),p=await app.project(),other=await app.project();
+  const meta={name:'统计',icon:'文',description:'检查文件',workspace:true,writes:['out.txt']};
+  const file=project=>join(sharedDir(project),'ProjectTools','check.html');
+  const source=(changes={})=>'<!-- alaya-tool '+JSON.stringify({...meta,...changes})+' -->\n<body>检查</body>';
+  for(const project of [p,other]) {
+    mkdirSync(join(sharedDir(project),'ProjectTools'));
+    writeFileSync(file(project),source());
+  }
+  const url=(project=p)=>app.base+'/api/projects/'+project.id+'/tools/shared/check.html';
+  const info=async project=>(await fetch(url(project))).json();
+  const post=async(action,key='',project=p)=>fetch(url(project)+'?target=out.txt',{method:'POST',headers:{
+    Origin:app.base,'Sec-Fetch-Site':'same-origin','X-Tool-Action':action,'X-Tool-Grant':key,
+    'X-Tool-Remember':'yes','X-Tool-Version':(await info(project)).version}});
+  assert.equal((await post('resume')).status,403);
+  const old=(await (await post('approve')).json()).key;
+  await app.restart();
+  assert.equal((await info()).authorized,true);
+  assert.equal((await info(other)).authorized,false);
+  assert.equal((await post('resume','',other)).status,403);
+  assert.equal((await post('write',old)).status,403);
+  writeFileSync(file(p),source({name:'新名称',description:'新说明',icon:'✓'}));
+  assert.equal((await info()).authorized,true);
+  for(const changed of [source()+'<!-- v2 -->',source({workspace:false}),source({unityBuild:true}),source({downloadZip:true}),source({writes:['other.txt']}),
+    source({commands:[{id:'verify',program:process.execPath,args:['--version']}]})]) {
+    writeFileSync(file(p),changed);
+    assert.equal((await info()).authorized,false);
+    assert.equal((await post('resume')).status,403);
+  }
+  writeFileSync(file(p),source());
+  const token=(await (await post('resume')).json()).key;
+  assert.equal((await post('write',token)).status,200);
+  assert.equal((await post('read',token)).status,200);
+  assert.equal((await post('approve','',other)).status,200);
+  assert.equal((await post('revoke')).status,200);
+  assert.equal((await post('read',token)).status,403);
+  assert.equal((await post('write',token)).status,403);
+  await app.restart();
+  assert.equal((await info()).authorized,false);
+  assert.equal((await info(other)).authorized,true);
+  const clear=await fetch(app.base+'/api/projects/'+other.id+'/tools',{method:'POST',
+    headers:{Origin:app.base,'Sec-Fetch-Site':'same-origin','X-Tool-Action':'revoke'}});
+  assert.equal(clear.status,200);
+  assert.equal((await info(other)).authorized,false);
+});
+
+test('停止工具中断本地命令并释放共享工程锁',async t=>{
+  const app=await fixture(t),p=await app.project();
+  const root=sharedDir(p),folder=join(root,'ProjectTools');
+  mkdirSync(folder);
+  const meta={name:'等待',description:'中途停止测试',icon:'文',commands:[{id:'wait',program:process.execPath,
+    args:['-e',"require('fs').writeFileSync('ready.txt','ok');setTimeout(()=>{},15000)"]}]};
+  writeFileSync(join(folder,'wait.html'),'<!-- alaya-tool '+JSON.stringify(meta)+' -->');
+  const url=app.base+'/api/projects/'+p.id+'/tools/shared/wait.html';
+  const {version}=await (await fetch(url)).json();
+  const headers={Origin:app.base,'Sec-Fetch-Site':'same-origin','X-Tool-Version':version};
+  const post=action=>fetch(url+'?target=wait',{method:'POST',headers:{...headers,'X-Tool-Action':action}});
+  headers['X-Tool-Grant']=(await (await post('approve')).json()).key;
+  const running=post('run');
+  for(let i=0;i<250 && !existsSync(join(root,'ready.txt'));i++) await delay(20);
+  assert.ok(existsSync(join(root,'ready.txt')));
+  assert.equal(app.studio.syncActivity(p.id).running,1);
+  assert.equal((await app.workspaceZip(p.id)).status,409);
+  assert.equal((await post('run')).status,409);
+  assert.equal((await post('close')).status,200);
+  assert.match((await (await running).json()).error,/取消/);
+  assert.equal(app.studio.syncActivity(p.id).running,0);
+  const zip=await app.workspaceZip(p.id);
+  assert.equal(zip.status,200);
+  await zip.arrayBuffer();
+});
 
 test('超时阶段下载仅包含本次修改，不泄露附件或凭据，重试不覆盖新版本',async t=>{
   let calls=0;
@@ -333,7 +546,7 @@ test('外部父目录移动后重启，受影响的任务安全失败，其他�
 });
 
 test('开启共享工程后，正式任务的追加使用独立会话，日常沟通仍用个人工位',async t=>{
-  const app=await fixture(t,async({cwd})=>({text:'已核对',threadId:cwd===dir?'game':'desk'}));
+  const app=await fixture(t,async({cwd})=>({text:'已核对',threadId:cwd===desk?'desk':'game'}));
   const {act,project,hire,finish,external,calls,restart}=app;
   const p=await project(external),w=await hire(p);
   const dir=sharedDir(p),desk=join(w.workspace,'Workspace');
@@ -350,7 +563,7 @@ test('开启共享工程后，正式任务的追加使用独立会话，日常�
   await send({mode:'chat'});
   await configure(false);
   await append();
-  assert.deepEqual(calls.map(c=>[c.cwd,c.threadId??null]),[
+  assert.deepEqual(calls.map(c=>[published(c.cwd),c.threadId??null]),[
     [desk,null],[dir,null],[dir,'game'],[desk,null],[desk,'desk']
   ]);
 });
@@ -380,11 +593,20 @@ for(const useLink of [false,true]) test('共享工程被换成'+(useLink?'其他
   if(!useLink) assert.equal(read(dir),'保留');
 });
 
-test('普通工单的 Codex 和 Gemini 串行修改同一份共享工程，验收保留最终稿，关闭后仍恢复到原目录',async t=>{
+test('普通工单并行编辑后由后提交的员工只读合并，整批提交',async t=>{
   const start=Promise.withResolvers(),end=Promise.withResolvers();
-  const app=await fixture(t,async({cwd,engine})=>{
+  const app=await fixture(t,async({cwd,engine,checkout,readOnly,outputSchema,prompt,threadId})=>{
+    if(readOnly && outputSchema?.properties.content) {
+      assert.equal(engine,'gemini');
+      assert.ok(!threadId);
+      assert.match(prompt,/原版 codex/);
+      assert.match(prompt,/原版 gemini/);
+      return {text:JSON.stringify({action:'merge',content:'原版 codex gemini'})};
+    }
+    checkout({edit:['Assets/Game.cs']});
     const file=join(cwd,'Assets','Game.cs');
     await (engine==='codex'?start:end).promise;
+    if(engine==='gemini' && read(file)==='原版') writeFileSync(join(cwd,'extra.txt'),'随整批文件提交');
     writeFileSync(file,read(file)+' '+engine);
     return {text:'完成修改'};
   });
@@ -401,7 +623,9 @@ test('普通工单的 Codex 和 Gemini 串行修改同一份共享工程，验�
     const task=await act('task.dispatch',{taskId:draft.id});
     const first=task.items[0].runId;
     second=task.items[1].runId;
-    assert.equal(app.store.get('runs',second).status,'queued');
+    assert.equal(app.store.get('runs',second).status,'running');
+    assert.notEqual(calls[0].cwd,calls[1].cwd);
+    assert.ok(calls.every(c=>c.cwd!==dir));
     start.resolve();
     assert.equal((await finish(first)).shared,true);
     initial=app.store.rows('artifacts').find(a=>a.runId===first);
@@ -410,17 +634,20 @@ test('普通工单的 Codex 和 Gemini 串行修改同一份共享工程，验�
     await act('artifact.restore',{artifactId:initial.id},409);
     assert.equal((await workspaceZip(p.id)).status,409);
   } finally {start.resolve();end.resolve();}
-  assert.equal((await finish(second)).shared,true);
-  assert.deepEqual(calls.map(c=>c.cwd),[dir,dir]);
-  assert.ok(calls.every(c=>c.prompt.includes('共享工程') && c.prompt.includes(' ../../Resources')));
+  assert.deepEqual((await finish(second)).merged,['Assets/Game.cs']);
+  assert.equal(read(join(dir,'extra.txt')),'随整批文件提交');
+  assert.deepEqual(calls.map(c=>published(c.cwd)),[dir,dir,dir]);
+  assert.ok(calls.slice(0,2).every(c=>c.prompt.includes('共享工程') && c.prompt.includes(' ../../Resources')));
   const {allow,deny}=calls[1].geminiSettings.permissions;
   const rule=(action,path)=>action+'_file('+path.replaceAll('\\','/')+')';
-  assert.ok(allow.includes(rule('write',dir)));
+  assert.ok(allow.includes(rule('write',calls[1].cwd)));
+  assert.ok(!allow.includes(rule('write',dir)));
   assert.ok(!allow.includes(rule('write',p.workspace)));
   for(const sub of ['Employees','Knowledge','Management']) assert.ok(deny.includes(rule('read',join(p.workspace,sub))));
   assert.equal(read(file),'原版 codex gemini');
   await act('task.complete',{taskId:draft.id});
-  assert.deepEqual(app.store.rows('artifacts').filter(a=>a.adopted).map(a=>a.runId),[second]);
+  assert.deepEqual(app.store.rows('artifacts').filter(a=>a.adopted).map(a=>[a.name,a.runId]).sort(),
+    [['Assets/Game.cs',second],['extra.txt',second]]);
   await act('project.configure',{projectId:p.id,settings:{sharedWorkspace:false}});
   await act('artifact.restore',{artifactId:initial.id});
   assert.equal(read(file),'原版 codex');
@@ -441,7 +668,7 @@ test('工单追加沿用明确指定的共享工程，普通分工跟随项目�
     }
   }
   const desk=join(w.workspace,'Workspace'),dir=sharedDir(p);
-  assert.deepEqual(calls.map(c=>c.cwd),[desk,dir,desk,dir,dir,dir]);
+  assert.deepEqual(calls.map(c=>published(c.cwd)),[desk,dir,desk,dir,dir,dir]);
 });
 
 test('共享工程中 DeepSeek 的文字任务由工作站代存，日常沟通不产生交付',async t=>{
@@ -457,7 +684,12 @@ test('共享工程中 DeepSeek 的文字任务由工作站代存，日常沟通�
 });
 
 test('直属工程任务回滚和重试保留共享目录，交接从共享目录读取指定快照',async t=>{
-  const app=await fixture(t,async({cwd})=>{
+  const app=await fixture(t,async({cwd,checkout})=>{
+    checkout({edit:['main.js']});
+    if(app.calls.length===3) {
+      const a=app.store.rows('artifacts').find(a=>a.name==='main.js');
+      assert.equal(read(join(cwd,'.inputs',a.id,a.name)),'游戏!');
+    }
     const file=join(cwd,'main.js');
     writeFileSync(file,read(file)+'!');
     if(app.calls.length===1) throw new Error('模拟中断');
@@ -479,11 +711,11 @@ test('直属工程任务回滚和重试保留共享目录，交接从共享目�
   const a=app.store.rows('artifacts').find(a=>a.runId===retry.id);
   const handoff=await act('artifact.adopt',{artifactId:a.id,workerId:next.id});
   await finish(handoff.handoffIds[0]);
-  assert.deepEqual(calls.map(c=>c.cwd),[dir,dir,dir]);
+  assert.deepEqual(calls.map(c=>published(c.cwd)),[dir,dir,dir]);
   assert.equal(read(file),'游戏!!');
-  const input=join(dir,'.inputs',a.id,a.name);
+  const input=join(calls.at(-1).cwd,'.inputs',a.id,a.name);
   assert.ok(calls.at(-1).prompt.includes(input));
-  assert.equal(read(input),'游戏!');
+  assert.ok(!existsSync(join(dir,'.inputs',a.id,a.name)));
 });
 
 test('工程会议的 PM 在个人工位协调，执行与审阅员工进入同一共享工程',async t=>{
@@ -510,7 +742,7 @@ test('工程会议的 PM 在个人工位协调，执行与审阅员工进入同�
   const room=()=>app.store.get('meetings',m.id);
   for(let i=0;i<250 && ['working','planning'].includes(room().status);i++) await delay(10);
   assert.equal(room().status,'review');
-  assert.deepEqual(calls.map(c=>c.cwd),[pm,dir,pm,dir,pm]);
+  assert.deepEqual(calls.map(c=>published(c.cwd)),[pm,dir,pm,dir,pm]);
   assert.equal(read(join(dir,'game.js')),'脚本');
   assert.equal(app.store.get('artifacts',room().resultArtifactIds[0]).shared,true);
 });
@@ -571,7 +803,7 @@ test('共享工程下载期间新任务排队，断开连接后恢复调度',asy
   writeFileSync(join(sharedDir(p),'result.md'),'原稿');
   let run;
   await assert.rejects(studio.downloadWorkspace(p.id,async()=>{
-    run=await act('chat.send',{workerId:w.id,mode:'new',text:'修改文件'});
+    run=await act('chat.send',{workerId:w.id,mode:'new',text:'修改文件 result.md'});
     assert.equal(store.get('runs',run.id).status,'queued');
     assert.equal(calls.length,0);
     throw new Error('模拟取消下载');
@@ -585,7 +817,7 @@ test('共享工单串行接力修改同一文件，只归档最终稿，连续�
   let writer,reviewer,shared;
   const app=await fixture(t,async({cwd,workerId,onThread})=>{
     const file=join(cwd,'notes.md');
-    if(cwd!==shared) {
+    if(!cwd.startsWith(join(shared,'..','Run-'))) {
       await onThread('private-'+workerId);
       writeFileSync(file,'私人笔记');
       return {text:'工位已就绪'};
@@ -627,7 +859,7 @@ test('共享工单串行接力修改同一文件，只归档最终稿，连续�
     await act('artifact.restore',{artifactId:initial.id},409);
   } finally {releaseWriter.resolve();releaseReviewer.resolve();}
   assert.equal((await finish(second)).shared,true);
-  assert.deepEqual(calls.slice(2).map(c=>[c.workerId,c.cwd]),[[writer.id,shared],[reviewer.id,shared]]);
+  assert.deepEqual(calls.slice(2).map(c=>[c.workerId,published(c.cwd)]),[[writer.id,shared],[reviewer.id,shared]]);
   assert.ok(calls.slice(2).every(c=>!c.threadId));
   const file=join(shared,'notes.md');
   assert.equal(read(file),'第一版，已校对');
@@ -650,6 +882,268 @@ test('共享工单串行接力修改同一文件，只归档最终稿，连续�
     assert.equal(saved.threadId,'private-'+w.id);
     assert.equal(app.store.get('tasks',draft.id).threads[w.id+'-shared'],'shared-'+w.id);
     assert.equal(read(join(w.workspace,'Workspace','notes.md')),'私人笔记');
+  }
+});
+
+for(const failure of ['timeout','execution','success']) test('跨任务隔离：另一名员工先交付后，慢任务 '+failure+' 不覆盖已交付成果',async t=>{
+  const release=Promise.withResolvers();
+  let slow;
+  const app=await fixture(t,async({cwd,workerId,checkout})=>{
+    checkout(workerId===slow.id?{edit:['old.txt']}:{sync:['old.txt']});
+    if(workerId===slow.id) {
+      writeFileSync(join(cwd,'slow.txt'),'阶段稿');
+      rmSync(join(cwd,'old.txt'));
+      await release.promise;
+      if(failure!=='success') throw Object.assign(new Error('模拟中断'),{code:failure});
+    } else {
+      assert.ok(!existsSync(join(cwd,'slow.txt')));
+      assert.equal(read(join(cwd,'old.txt')),'初始');
+      writeFileSync(join(cwd,'new.txt'),'已交付');
+    }
+    return {text:'已保存'};
+  });
+  const {act,hire,finish,store}=app;
+  const p=await act('project.create',{name:'隔离',pm:job,settings:{sharedWorkspace:true}});
+  slow=await hire(p);
+  const fast=await hire(p),dir=sharedDir(p);
+  writeFileSync(join(dir,'old.txt'),'初始');
+  const send=w=>act('chat.send',{workerId:w.id,mode:'new',text:'独立制作'});
+  const first=await send(slow);
+  try {
+    const other=await send(fast);
+    await finish(other.id);
+    assert.equal(store.get('runs',first.id).status,'running');
+    assert.equal(read(join(dir,'new.txt')),'已交付');
+    assert.equal(read(join(dir,'old.txt')),'初始');
+    assert.ok(!existsSync(join(dir,'slow.txt')));
+  } finally {release.resolve();}
+  const run=await finish(first.id,failure==='success'?'completed':'failed');
+  if(failure==='timeout') assert.deepEqual(store.progressFiles(run).map(f=>f.name),['slow.txt']);
+  assert.equal(read(join(dir,'new.txt')),'已交付');
+  assert.equal(existsSync(join(dir,'old.txt')),failure!=='success');
+  assert.equal(existsSync(join(dir,'slow.txt')),failure==='success');
+  assert.deepEqual(readdirSync(join(dir,'..')).filter(n=>n.startsWith('Run-')),[]);
+});
+
+test('同一轮 PM 分工并行，下一轮协调读取两份合入成果',async t=>{
+  const release=Promise.withResolvers(),both=Promise.withResolvers(),started=[];
+  let members,round=0;
+  const app=await fixture(t,async({cwd,workerId,outputSchema})=>{
+    if(outputSchema?.properties.action) {
+      const dispatch=round++===0;
+      return {text:JSON.stringify({action:dispatch?'dispatch':'ask',title:'并行测试',summary:'核对分工',deliveryType:'files',
+        assignments:dispatch?members.map(w=>({workerId:w.id,kind:'work',instruction:'制作独立文档',artifactIds:[]})):[],
+        artifactIds:[],reviewerIds:[]})};
+    }
+    started.push(cwd);
+    if(started.length===2) both.resolve();
+    await release.promise;
+    writeFileSync(join(cwd,workerId+'.txt'),'完成');
+    return {text:'完成'};
+  });
+  const p=await app.act('project.create',{name:'同轮',pm:job,settings:{sharedWorkspace:true}});
+  members=[await app.hire(p),await app.hire(p)];
+  const m=await app.act('meeting.open',{projectId:p.id,text:'制作两份独立文档'});
+  try {
+    await Promise.race([both.promise,delay(2500,null,{ref:false})]);
+    assert.equal(new Set(started).size,2);
+    assert.equal(round,1);
+  } finally {release.resolve();}
+  for(let i=0;i<250 && round<2;i++) await delay(10);
+  assert.equal(round,2);
+  for(const w of members) assert.equal(read(join(sharedDir(p),w.id+'.txt')),'完成');
+  assert.equal(app.store.get('meetings',m.id).status,'clarify');
+});
+
+test('员工在接力任务中等待时，可以先执行另一项独立任务',async t=>{
+  const release=Promise.withResolvers();
+  let writer;
+  const app=await fixture(t,async({cwd,workerId,prompt})=>{
+    if(workerId===writer.id) {
+      await release.promise;
+      writeFileSync(join(cwd,'draft.md'),'第一版');
+    } else if(prompt.includes('制作独立工具')) {
+      writeFileSync(join(cwd,'tool.md'),'独立任务');
+    } else {
+      assert.equal(read(join(cwd,'draft.md')),'第一版');
+      writeFileSync(join(cwd,'draft.md'),'已校对');
+    }
+    return {text:'完成'};
+  });
+  const p=await app.act('project.create',{name:'跨任务',pm:job,settings:{sharedWorkspace:true}});
+  writer=await app.hire(p);
+  const editor=await app.hire(p);
+  const draft=await app.act('task.create',{projectId:p.id,title:'接力',brief:'撰写后校对',
+    items:[writer,editor].map(w=>({workerId:w.id,kind:'shared',brief:'编辑文档'}))});
+  const task=await app.act('task.dispatch',{taskId:draft.id});
+  const second=task.items[1].runId;
+  try {
+    const tool=await app.act('chat.send',{workerId:editor.id,mode:'new',text:'制作独立工具'});
+    await app.finish(tool.id);
+    assert.equal(read(join(sharedDir(p),'tool.md')),'独立任务');
+    assert.match(app.store.get('runs',second).queueReason,/接力/);
+  } finally {release.resolve();}
+  await app.finish(second);
+  assert.equal(read(join(sharedDir(p),'draft.md')),'已校对');
+});
+
+test('交付事务在收集文件后失败，只撤回本次增删改，保留同事已提交内容',async t=>{
+  const {project,hire,store}=await fixture(t);
+  const p=await project(),w=await hire(p),dir=sharedDir(p);
+  const run={id:randomUUID(),projectId:p.id,workerId:w.id,shared:true,isolated:true};
+  writeFileSync(join(dir,'old.txt'),'原文');
+  writeFileSync(join(dir,'deleted.txt'),'保留');
+  store.before(run);
+  const copy=store.runDir(run);
+  writeFileSync(join(dir,'colleague.txt'),'同事的交付');
+  writeFileSync(join(copy,'old.txt'),'更新');
+  writeFileSync(join(copy,'added.txt'),'新增');
+  rmSync(join(copy,'deleted.txt'));
+  assert.throws(()=>store.tx(()=>{
+    store.collect(run);
+    assert.equal(read(join(dir,'old.txt')),'更新');
+    throw new Error('交付校验失败');
+  }),/交付校验失败/);
+  store.rollbackRun(run);
+  store.discardCopy(run);
+  assert.equal(read(join(dir,'old.txt')),'原文');
+  assert.equal(read(join(dir,'deleted.txt')),'保留');
+  assert.equal(read(join(dir,'colleague.txt')),'同事的交付');
+  assert.ok(!existsSync(join(dir,'added.txt')));
+  assert.equal(store.rows('artifacts').length,0);
+});
+
+test('版本管理按需签出，场景和 meta 互斥，未签出的文件保留，支持完整副本兜底',async t=>{
+  const release=Promise.withResolvers();
+  let a;
+  const app=await fixture(t,async({workerId,cwd,checkout})=>{
+    assert.ok(!existsSync(join(cwd,'large.bin')));
+    if(workerId===a.id) {
+      writeFileSync(join(cwd,'.alaya-tmp','request.json'),JSON.stringify({id:'r1',edit:['map.unity']}));
+      const response=join(cwd,'.alaya-tmp','r1.json');
+      for(let i=0;i<150 && !existsSync(response);i++) await delay(10);
+      assert.ok(JSON.parse(read(response)).ok);
+      await release.promise;
+      writeFileSync(join(cwd,'map.unity'),'场景已更新');
+    } else {
+      assert.throws(()=>checkout({edit:['map.unity.meta']}),/独占/);
+      assert.throws(()=>checkout({edit:['../secret']}),/清单/);
+      assert.throws(()=>checkout({sync:['.env']}),/清单/);
+      checkout({add:['sprite.png']});
+      assert.deepEqual(checkout({release:['sprite.png']}).released,['sprite.png']);
+      checkout({sync:['read.md']});
+      assert.equal(read(join(cwd,'read.md')),'资料');
+      assert.equal(checkout({full:true}).mode,'full');
+      assert.ok(existsSync(join(cwd,'large.bin')));
+      writeFileSync(join(cwd,'read.md'),'新资料');
+    }
+    return {text:'完成'};
+  });
+  const p=await app.act('project.create',{name:'按需',pm:job,settings:{sharedWorkspace:true}});
+  a=await app.hire(p);
+  const b=await app.hire(p),dir=sharedDir(p);
+  for(const [n,t] of [['read.md','资料'],['map.unity','原场景'],['map.unity.meta','meta'],['.env','private'],['large.bin',Buffer.alloc(1048576)]]) writeFileSync(join(dir,n),t);
+  const send=w=>app.act('chat.send',{mode:'new',workerId:w.id,text:'修改场景或资料'});
+  const first=await send(a);
+  try {
+    for(let i=0;i<200 && !app.store.get('runs',first.id).opened;i++) await delay(10);
+    assert.equal((await fetch(app.base+'/api/projects/'+p.id+'/versions')).status,404);
+    const visible=(await app.state()).runs.find(r=>r.id===first.id);
+    assert.ok(!('opened' in visible) && !('workMode' in visible));
+    await app.finish((await send(b)).id);
+  } finally {release.resolve();}
+  await app.finish(first.id);
+  assert.equal(read(join(dir,'map.unity')),'场景已更新');
+  assert.equal(read(join(dir,'read.md')),'新资料');
+  assert.equal(statSync(join(dir,'large.bin')).size,1048576);
+  assert.ok(!existsSync(join(dir,'..','Run-'+first.id)));
+});
+
+test('不相交的文本修改直接合并，无需额外调用模型',async t=>{
+  let a;
+  const release=Promise.withResolvers();
+  const app=await fixture(t,async({workerId,cwd,checkout})=>{
+    checkout({edit:['main.cs']});
+    if(workerId===a.id) await release.promise;
+    const file=join(cwd,'main.cs');
+    writeFileSync(file,workerId===a.id?'A\nb\nc\n':'a\nb\nC\n');
+    return {text:'已修改'};
+  });
+  const p=await app.act('project.create',{name:'合并',pm:job,settings:{sharedWorkspace:true}});
+  a=await app.hire(p);
+  const b=await app.hire(p),file=join(sharedDir(p),'main.cs');
+  writeFileSync(file,'a\nb\nc\n');
+  const send=w=>app.act('chat.send',{mode:'new',workerId:w.id,text:'修改代码'});
+  const first=await send(a);
+  try { await app.finish((await send(b)).id); } finally {release.resolve();}
+  const run=await app.finish(first.id);
+  assert.deepEqual(run.merged,['main.cs']);
+  assert.equal(read(file),'A\nb\nC\n');
+  assert.equal(app.calls.length,2);
+  assert.equal((await fetch(app.base+'/api/projects/'+p.id+'/versions/'+run.id+'?name=main.cs')).status,404);
+  await app.act('version.resolve',{runId:run.id,projectId:p.id},400);
+});
+
+test('未签出的覆盖自动搁置，不能通过合并绕过签出',async t=>{
+  const app=await fixture(t,async({cwd})=>{
+    writeFileSync(join(cwd,'a.txt'),'草稿');
+    return {text:'提交'};
+  });
+  const p=await app.act('project.create',{name:'搁置',pm:job,settings:{sharedWorkspace:true}});
+  const w=await app.hire(p),file=join(sharedDir(p),'a.txt');
+  writeFileSync(file,'初版');
+  const run=await app.act('chat.send',{mode:'new',workerId:w.id,text:'制作说明'});
+  assert.equal((await app.finish(run.id,'failed')).failureKind,'merge-conflict');
+  assert.equal(read(file),'初版');
+  await app.restart();
+  const saved=app.store.progressFiles(app.store.get('runs',run.id));
+  assert.equal(read(saved[0].path),'草稿');
+  assert.equal(read(file),'初版');
+  assert.equal(app.calls.length,1);
+});
+
+for(const mode of ['stale','invalid','cancel','binary']) test('自动合并只使用已核对的版本并保护同事成果 · '+mode,async t=>{
+  let head,run,attempts=0;
+  const name=mode==='binary'?'actor.png':'player.json';
+  const app=await fixture(t,async({cwd,readOnly,checkout,prompt,signal,outputSchema,approve})=>{
+    if(!readOnly) {
+      checkout({edit:[name]});
+      writeFileSync(join(cwd,name),'{"mine":1}');
+      writeFileSync(join(cwd,'extra.txt'),'另一份成果');
+      writeFileSync(head,'{"head":1}');
+      return {text:'完成'};
+    }
+    attempts++;
+    assert.equal(await approve('修改工程'),false);
+    assert.ok(outputSchema.properties.content);
+    const input=JSON.parse(prompt.split('\n').at(-1));
+    assert.equal(input.base,'{}');
+    assert.equal(input.mine,'{"mine":1}');
+    assert.equal(input.head,read(head));
+    if(mode==='invalid') return {text:JSON.stringify({action:'merge',content:'{bad'})};
+    if(mode==='cancel') {
+      while(!run) await delay(1);
+      await app.act('run.cancel',{runId:run.id});
+      assert.ok(signal.aborted);
+    }
+    if(mode==='stale' && attempts===1) writeFileSync(head,'{"head":2}');
+    return {text:JSON.stringify({action:'merge',content:JSON.stringify({head:attempts,mine:1})})};
+  });
+  const p=await app.act('project.create',{name:'内部合并',pm:job,settings:{sharedWorkspace:true}});
+  const w=await app.hire(p);
+  head=join(sharedDir(p),name);
+  writeFileSync(head,'{}');
+  run=await app.act('chat.send',{mode:'new',workerId:w.id,text:'补充资源'});
+  const end=await app.finish(run.id,mode==='stale'?'completed':mode==='cancel'?'cancelled':'failed');
+  if(mode==='stale') {
+    assert.equal(attempts,2);
+    assert.deepEqual(JSON.parse(read(head)),{head:2,mine:1});
+    assert.equal(read(join(sharedDir(p),'extra.txt')),'另一份成果');
+  } else {
+    assert.equal(attempts,mode==='binary'?0:mode==='cancel'?1:2);
+    assert.equal(read(head),'{"head":1}');
+    assert.ok(!existsSync(join(sharedDir(p),'extra.txt')));
+    if(mode!=='cancel') assert.equal(end.failureKind,'merge-conflict');
   }
 });
 
@@ -678,7 +1172,73 @@ test('共享工单失败后只回滚共享区，重试仍在同一工程内执�
   assert.equal(existsSync(join(shared,'partial.txt')),false);
   const retry=await act('run.retry',{runId});
   assert.equal((await finish(retry.id)).shared,true);
-  assert.deepEqual(calls.map(c=>c.cwd),[shared,shared]);
+  assert.deepEqual(calls.map(c=>published(c.cwd)),[shared,shared]);
   assert.equal(read(join(shared,'result.md')),'原稿，重试成功');
   assert.equal(read(join(w.workspace,'Workspace','result.md')),'个人记录');
+});
+
+test('恢复后原地接续，历次验收隔离同名成果和会议纪要',async t=>{
+  let n=0;
+  const app=await fixture(t,async({cwd})=>{
+    writeFileSync(join(cwd,'result.txt'),'version-'+(++n));
+    return {text:'提交第'+n+'版'};
+  });
+  const p=await app.project(),w=await app.hire(p),projectId=p.id;
+  const m=await app.act('meeting.open',{projectId,memberIds:[w.id],text:'制作文档'});
+  const room=()=>app.store.get('meetings',m.id),task=()=>app.store.get('tasks',m.taskId);
+  const tree=()=>app.store.get('projects',projectId).taskTree||{revision:0};
+  const edit=(op,fields)=>app.act('task.tree',{projectId,revision:tree().revision,op,...fields});
+  const accept=()=>app.act('meeting.accept',{meetingId:m.id,revision:room().revision});
+  await app.finish(room().runIds.at(-1));
+  const parent=(await edit('create',{name:'整理'})).key;
+  await edit('move',{key:m.id,parent});
+  await accept();
+  if(!task().archivedAt) await edit('archive',{key:m.id});
+  const first=task().deliveries[0],minutes=join(p.workspace,first.minutesPath),before=read(minutes);
+  await app.restart();
+  assert.equal((await edit('restore',{key:m.id})).meetingId,m.id);
+  assert.equal(tree().nodes.find(node=>node.key===m.id).parent,parent);
+  assert.equal(room().status,'clarify');
+  assert.equal(task().status,'waiting');
+  assert.deepEqual(room().memberIds,m.memberIds);
+  assert.ok(!task().archivedAt);
+  assert.equal(n,1);
+  await app.act('meeting.accept',{meetingId:m.id,revision:first.revision},409);
+  await app.act('meeting.say',{meetingId:m.id,text:'更新文档'});
+  await app.finish(room().runIds.at(-1));
+  await accept();
+  await app.restart();
+  const [old,next]=task().deliveries;
+  assert.deepEqual(old,first);
+  assert.equal(next.number,2);
+  assert.notEqual(next.minutesPath,first.minutesPath);
+  assert.equal(read(minutes),before);
+  assert.match(read(join(p.workspace,next.minutesPath)),/更新文档/);
+  const zip=(record,pid=projectId)=>fetch(app.base+'/api/projects/'+pid+'/deliveries/'+m.taskId+'/'+record.id+'.zip');
+  for(const d of [old,next]){
+    const res=await zip(d);
+    assert.equal(res.status,200);
+    const bytes=Buffer.from(await res.arrayBuffer());
+    assert.ok(bytes.includes('version-'+d.number));
+    assert.ok(!bytes.includes('version-'+(3-d.number)));
+  }
+  assert.equal((await zip(old,(await app.project()).id)).status,404);
+  assert.equal((await zip({id:randomUUID()})).status,404);
+});
+
+test('老版本只有验收消息和纪要时，恢复补记首次验收且不重复',async t=>{
+  const app=await fixture(t),p=await app.project(),w=await app.hire(p);
+  const room=await app.act('meeting.open',{projectId:p.id,memberIds:[w.id],text:'提交文档'});
+  await app.finish(room.runIds[0]);
+  const readRoom=()=>app.store.get('meetings',room.id);
+  const task=()=>app.store.get('tasks',room.taskId);
+  await app.act('meeting.accept',{meetingId:room.id,revision:readRoom().revision});
+  const first=task().deliveries[0];
+  app.store.patch('tasks',room.taskId,{deliveries:undefined});
+  await app.act('task.reopen',{meetingId:room.id,revision:readRoom().revision});
+  assert.deepEqual(task().deliveries,[{...first,id:task().deliveries[0].id}]);
+  await app.act('meeting.say',{meetingId:room.id,text:'补充文档'});
+  await app.finish(readRoom().runIds.at(-1));
+  await app.act('meeting.accept',{meetingId:room.id,revision:readRoom().revision});
+  assert.equal(task().deliveries.length,2);
 });

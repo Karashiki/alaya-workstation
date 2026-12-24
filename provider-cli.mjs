@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { accessSync, constants, readFileSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
@@ -248,6 +249,7 @@ function parse(config, raw, field) {
   return { text }
 }
 
+export { stop as stopProcessTree, environment as cliEnvironment }
 function stop(child) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
   if (!windows) {
@@ -284,7 +286,7 @@ async function execute(config, [binary, ...pre], call, { cwd, env, prompt, signa
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
   child.stdout.on('data', chunk => {
-    onActivity?.()
+    if(chunk.trim()) onActivity?.({type:'text',key:createHash('sha256').update(chunk).digest('hex'),label:'正在接收输出'})
     if (overflow) return
     raw += chunk
     if (raw.length > 16 * 1024 * 1024) { overflow = true; cancel() }

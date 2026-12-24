@@ -44,6 +44,19 @@ small,.muted { color: var(--muted); }
 .pm-label { background:var(--ink); color:var(--surface); font:11px var(--mono); padding:2px 4px; margin-inline-start:5px; border-radius:3px; }
 .project-alert { background:var(--surface);padding:10px 16px;margin:-4px auto 14px;border:1px solid var(--rule);border-left:4px solid var(--ink);font-size:13px; }
 .head-tools { display: flex; gap: 8px; align-items: center; border-left: 1px solid var(--rule); padding-left: 25px; }
+.stack-head:has([data-action="tools-refresh"]) { flex-wrap:wrap; }
+#tools-list { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); }
+#tools-list > :is(.large-empty,.project-alert) { grid-column:1/-1; }
+.tool-entry { display:flex; gap:8px; align-items:stretch; flex-direction:column; min-width:0; }
+.tool-entry .tool-row { flex:1; min-width:0; }
+.tool-entry [data-action="tools-revoke"] { align-self:flex-end; color:var(--red); white-space:nowrap; }
+.tool-row { display:flex; gap:14px; padding:18px; white-space:normal; text-align:left; align-items:center; font-weight:400; overflow-wrap:anywhere; }
+.tool-row span:first-child { font-size:23px; width:34px; text-align:center; }
+.tool-row small { display:block; margin-top:5px; color:var(--muted); }
+#dialog:has(#tool-frame) { width:min(960px,96vw); }
+#tool-frame { width:100%; height:60dvh; border:1px solid var(--rule); background:white; }
+#tool-permission, #tool-status { overflow-wrap:anywhere; }
+#tool-permission pre { white-space:pre-wrap; padding:10px; background:var(--paper); user-select:text; }
 .head-tools select { max-width: min(32vw,300px); min-width: 122px; height: 34px; padding: 4px 27px 4px 9px; border-color: var(--ink); }
 :is(#project-folder,#project-settings):not([hidden]) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; padding: 0 9px; font-size: 12px; }
 .project-caption,.local { color: var(--muted); font-size: 12px; }
@@ -203,6 +216,9 @@ button.destructive { color: var(--red-dark); }
 .runtime-commands details { margin-bottom:0; font-size:12px; overflow-wrap:anywhere; }
 .runtime-commands details p { margin-top:6px; }
 .run-activity { display:block; margin-top:5px; font-size:12px; overflow-wrap:anywhere; }
+.monitor-fields { display:grid; gap:8px; padding-block:10px; min-width:0; }
+.monitor-fields [hidden] { display:none; }
+.run-activity strong { color:var(--green-dark, #27735b); }
 .run-activity.idle strong { display:block; color:var(--red-dark); }
 .run-timings { margin-top:6px; min-width:0; }
 .run-timings small { display:block; font-size:12px; line-height:1.55; margin-top:4px; overflow-wrap:anywhere; }

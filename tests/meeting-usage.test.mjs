@@ -55,6 +55,20 @@ test('工程执行按原 Shared/Workspace 目录和会议线程统计，忽略�
   assert.equal(report.totals.usage.total_tokens,120);
 });
 
+test('隔离副本续接原会话时按项目和线程统计，排除并行员工的副本',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  input.project.workspace=join(tmpdir(),'sample-game');
+  Object.assign(first,{shared:true,isolated:true,codexThreadId:'game'});
+  for(const id of ['game','other']) {
+    await session(id,0,[event(1,'task_started','turn'),user(2,first.prompt),response(3,id,'turn',id),event(4,'task_complete','turn')],
+      {cwd:join(input.project.workspace,'Shared','Run-'+id)});
+  }
+  const report=await measureMeeting(input);
+  assert.deepEqual(report.runs[0].threadIds,['game']);
+  assert.equal(report.totals.usage.total_tokens,120);
+});
+
 test('parallel requests isolate meetings, project scope, deduplication and private log content',async t=>{
   const {input,session}=await logs(t);
   const [first]=input.runs;

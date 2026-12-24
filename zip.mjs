@@ -3,7 +3,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { crc32 } from 'node:zlib';
+import { crc32, createDeflateRaw } from 'node:zlib';
 
 // STORE keeps already-compressed project images and video cheap to deliver. Sizes
 // and checksums go in data descriptors so files stream directly to the browser.
@@ -21,11 +21,12 @@ function zip64(values) {
 }
 
 function localHeader(entry) {
-  const extra = zip64(entry.large ? [entry.size, entry.size] : []);
+  const extra = zip64(entry.large ? [entry.size, entry.compress?0:entry.size] : []);
   const h = Buffer.alloc(30);
   h.writeUInt32LE(0x04034b50);
   h.writeUInt16LE(entry.large ? 45 : 20, 4);
   h.writeUInt16LE(flags, 6);
+  if(entry.compress) h.writeUInt16LE(8, 8);
   h.writeUInt16LE(entry.time, 10);
   h.writeUInt16LE(entry.date, 12);
   if (entry.large) { h.writeUInt32LE(limit, 18); h.writeUInt32LE(limit, 22); }
@@ -39,10 +40,10 @@ function descriptor(entry, checksum) {
   d.writeUInt32LE(0x08074b50);
   d.writeUInt32LE(checksum, 4);
   if (entry.large) {
-    d.writeBigUInt64LE(BigInt(entry.size), 8);
+    d.writeBigUInt64LE(BigInt(entry.packed), 8);
     d.writeBigUInt64LE(BigInt(entry.size), 16);
   } else {
-    d.writeUInt32LE(entry.size, 8);
+    d.writeUInt32LE(entry.packed, 8);
     d.writeUInt32LE(entry.size, 12);
   }
   return d;
@@ -50,7 +51,7 @@ function descriptor(entry, checksum) {
 
 function centralHeader(entry, checksum, offset) {
   const wideOffset = offset >= limit;
-  const values = entry.large ? [entry.size, entry.size] : [];
+  const values = entry.large ? [entry.size, entry.packed] : [];
   if (wideOffset) values.push(offset);
   const extra = zip64(values);
   const h = Buffer.alloc(46);
@@ -58,10 +59,11 @@ function centralHeader(entry, checksum, offset) {
   h.writeUInt16LE(45, 4);
   h.writeUInt16LE(entry.large || wideOffset ? 45 : 20, 6);
   h.writeUInt16LE(flags, 8);
+  if(entry.compress) h.writeUInt16LE(8, 10);
   h.writeUInt16LE(entry.time, 12);
   h.writeUInt16LE(entry.date, 14);
   h.writeUInt32LE(checksum, 16);
-  h.writeUInt32LE(entry.large ? limit : entry.size, 20);
+  h.writeUInt32LE(entry.large ? limit : entry.packed, 20);
   h.writeUInt32LE(entry.large ? limit : entry.size, 24);
   h.writeUInt16LE(entry.name.length, 28);
   h.writeUInt16LE(extra.length, 30);
@@ -115,9 +117,17 @@ async function* archive(entries) {
           info.size !== entry.size || info.mtimeMs !== entry.mtimeMs || relative(entry.canonical, await realpath(entry.path))) {
         throw new Error('打包文件已变更或包含链接');
       }
-      for await (const chunk of file.createReadStream({autoClose:false})) {
-        size += chunk.length;
-        checksum = crc32(chunk, checksum);
+      async function* contents() {
+        for await (const chunk of file.createReadStream({autoClose:false})) {
+          size += chunk.length;
+          checksum = crc32(chunk, checksum);
+          yield chunk;
+        }
+      }
+      entry.packed=0;
+      const data=entry.compress?Readable.from(contents()).compose(createDeflateRaw({level:3})):contents();
+      for await (const chunk of data) {
+        entry.packed+=chunk.length;
         yield chunk;
       }
       if ((await file.stat()).mtimeMs !== entry.mtimeMs) throw new Error('交付文件在打包过程中发生变化');
@@ -128,7 +138,7 @@ async function* archive(entries) {
     const d = descriptor(entry, checksum);
     yield d;
     central.push(centralHeader(entry, checksum, start));
-    offset += header.length + size + d.length;
+    offset += header.length + entry.packed + d.length;
   }
   const centralStart = offset;
   for (const header of central) {
@@ -140,7 +150,7 @@ async function* archive(entries) {
   yield endRecords(entries.length, centralStart, length, wide);
 }
 
-export async function streamZip(response, entries, {workspaceRoot}={}) {
+export async function streamZip(response, entries, {workspaceRoot,compress=false}={}) {
   const seen = new Set();
   const prepared = [];
   for (const entry of entries) {
@@ -162,7 +172,7 @@ export async function streamZip(response, entries, {workspaceRoot}={}) {
     // Live file names must resolve exactly under the validated project root.
     // Snapshot blobs can have unrelated names and Windows short-path aliases.
     const canonical = workspaceRoot ? join(workspaceRoot,name) : await realpath(entry.path);
-    prepared.push({ name: bytes, path: entry.path, canonical, size: info.size, large: info.size >= limit, date, time,
+    prepared.push({ name: bytes, path: entry.path, canonical, size: info.size, compress, large: info.size >= (compress?0xf0000000:limit), date, time,
       dev:info.dev, ino:info.ino, mtimeMs:info.mtimeMs });
   }
   response.setHeader?.('Content-Type', 'application/zip');

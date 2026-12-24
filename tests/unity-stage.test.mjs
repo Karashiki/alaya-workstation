@@ -1,3 +1,5 @@
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -116,6 +118,28 @@ test('源目录联接、硬链接、缺失目录和不合法的编辑器版本�
   await assert.rejects(stageUnityProject(workspace),safe);
   assert.deepEqual(readdirSync(profile),[]);
   assert.equal(text(join(outside,'private.txt')),'untouched');
+});
+
+test('发布改名短暂受阻时重试同一批次，持续故障保留操作、错误码和相对路径',async t=>{
+  const {workspace,output,safe}=fixture(t);
+  const original=fsPromises.rename;
+  let attempts=0;
+  const mock=t.mock.method(fsPromises,'rename',async(from,to)=>{
+    attempts++;
+    if(attempts===2) return original(from,to);
+    throw Object.assign(new Error('private '+from),{code:attempts===1?'EBUSY':'EXDEV',syscall:'rename',path:from,dest:to});
+  });
+  syncBuiltinESMExports();
+  try {
+    const events=[];
+    const batch=await publishUnityBuild(workspace,output,undefined,msg=>events.push(msg));
+    assert.ok(events.some(msg=>msg.includes('EBUSY')));
+    assert.equal(attempts,2);
+    await assert.rejects(publishUnityBuild(workspace,output),err=>safe(err) && err.message.includes('rename EXDEV') &&
+      err.diagnostic.destination.startsWith('Workspace/Builds/Windows-x64/') && err.diagnostic.attempt===1);
+    assert.equal(text(join(workspace,batch,'Game.exe')),'player');
+    assert.equal(readdirSync(join(workspace,'Builds','Windows-x64')).length,1);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test('交付完整批次，不覆盖旧版本，保留脱敏的构建报告',async t=>{

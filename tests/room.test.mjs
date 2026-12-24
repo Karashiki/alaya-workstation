@@ -125,6 +125,76 @@ async function fixture(t,scenario,{deepseek=false,availability=()=>({codex:true,
   },restart:async()=>{await close();open();}};
 }
 
+test('项目轮次上限只接受正整数，重启保留，用户追加后重计，不设上限仍保护空转',async t=>{
+  let n=0;
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    if(kind==='coordinate') return reply(decision('dispatch','继续',[assign(ctx.staff()[1],'work','修复导出')]));
+    assert.ok(n<6,'未及时暂停');
+    return {text:'第'+(++n)+'轮，仍然失败，错误码 '+n};
+  });
+  const configure=settings=>app.act('project.configure',{projectId:app.projectId,settings});
+  assert.equal(app.rows('projects')[0].settings.maxWaves,32);
+  for(const maxWaves of [0,-1,1.2,'2',null,Number.MAX_SAFE_INTEGER+1])
+    assert.throws(()=>configure({maxWaves}),/正整数/);
+  assert.throws(()=>configure({unlimitedWaves:1}),/不设上限/);
+  configure({maxWaves:1});
+  await app.restart();
+  app.start('导出');
+  const first=await app.until('clarify');
+  assert.match(first.entries.at(-1).text,/上限（1 轮）/);
+  assert.equal(n,1);
+  configure({unlimitedWaves:true});
+  await app.restart();
+  app.act('meeting.say',{text:'调整后继续'});
+  const paused=await app.until('clarify');
+  assert.equal(paused.waves,3);
+  assert.equal(n,4);
+  assert.match(paused.entries.at(-1).text,/受阻/);
+  assert.deepEqual(paused.activeRunIds,[]);
+  assert.equal(app.rows('projects')[0].settings.maxWaves,1);
+});
+
+for(const repeated of [true,false]) test('自动代存不掩盖'+(repeated?'重复反馈':'重复派工'),async t=>{
+  let n=0;
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    if(kind==='coordinate') return reply(decision('dispatch','再试',[assign(ctx.staff()[1],'work',repeated?'检查'+n:'修复导出')]));
+    assert.ok(++n<=3);
+    return {text:repeated?'等待环境准备':'尝试方法'+n};
+  });
+  app.start('修复导出');
+  const paused=await app.until('clarify');
+  assert.equal(n,3);
+  assert.match(paused.entries.at(-1).text,repeated?/反馈重复/:/重复派发/);
+  assert.equal(paused.entries.filter(e=>e.role==='worker').length,3);
+});
+
+test('相同分工持续产出不同内容时继续，超过原 16 轮仍能交付',async t=>{
+  let n=0;
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    if(kind==='coordinate') return reply(n===17?decision('deliver','完成',[],[ctx.file('批次17.txt').id]):
+      decision('dispatch','继续',[assign(ctx.staff()[1],'work','制作下一批')]));
+    await writeFile(join(args.cwd,'批次'+(++n)+'.txt'),String(n));
+    return {text:'本批完成'};
+  });
+  app.start('制作17批');
+  assert.equal((await app.until('review')).waves,18);
+});
+
+test('不同文字成果可以持续推进，交替重复的分工和反馈进入暂停',async t=>{
+  let n=0;
+  const app=await fixture(t,async(kind,args,ctx)=>{
+    assert.ok(n<10,'交替分工未暂停');
+    const step=n<4?n:n%2+4;
+    if(kind==='coordinate') return reply({...decision('dispatch','分析',[assign(ctx.staff()[1],'work','分析角度'+step)]),deliveryType:'conversation'});
+    n++;
+    return {text:'分析结论'+step};
+  });
+  app.start('分析方案');
+  const paused=await app.until('clarify');
+  assert.equal(n,8);
+  assert.match(paused.entries.at(-1).text,/重复循环/);
+});
+
 test('workspace references resolve at send time and preserve previous versions',async t=>{
   const app=await fixture(t,async()=>reply(decision('ask','请确认范围')));
   const file=join(app.workspace(),'说明.md'), key='workspace:说明.md';

@@ -151,10 +151,31 @@ const peopleUI = (() => {
   // Both steps share a form so returning to edit the project keeps model options intact.
   const projectFields=p=>field('项目名称',`<input name="name" required maxlength="80" placeholder="例如，星港物语" value="${e(p?.name)}">`)+
     field('项目描述',`<textarea name="description" rows="2" maxlength="4000" placeholder="游戏类型、平台和本阶段目标（选填）">${e(p?.description)}</textarea>`);
+  function waveControls(p) {
+    if(!data.capabilities?.defaultMaxWaves) return '';
+    const limit=p?.settings?.maxWaves ?? data.capabilities.defaultMaxWaves;
+    const unlimited=p?.settings?.unlimitedWaves;
+    return `<fieldset><legend>自动协作</legend>
+      <div class="field"><label for="wave-limit">PM 协调轮次上限</label>
+      <input type="number" name="maxWaves" id="wave-limit" min="1" max="9007199254740991" step="1" required value="${e(limit)}"${unlimited?' disabled':''}></div>
+      <label class="choice"><input type="checkbox" name="unlimitedWaves"${unlimited?' checked':''}>不设上限</label>
+      <small>每次新要求重新计数，多人并行算一轮。不设上限时仍会检测重复派工和成果停滞，暂停时保留已有成果。</small>
+    </fieldset>`;
+  }
+  function waveValues(f) {
+    if(!f.elements.maxWaves) return {};
+    const unlimitedWaves=f.elements.unlimitedWaves.checked;
+    const maxWaves=f.elements.maxWaves.valueAsNumber;
+    if(!Number.isSafeInteger(maxWaves) || maxWaves<1) {
+      if(unlimitedWaves) return {unlimitedWaves};
+      throw new Error('协作轮次上限必须是正整数');
+    }
+    return {maxWaves,unlimitedWaves};
+  }
   function workspaceChoice(p) {
     const supported=data.capabilities?.sharedWorkspace===true;
     const hint=supported
-      ? '新派的正式任务会在 <code>Shared/Workspace</code> 中依次执行。允许操作工程的 CLI 员工可修改文件，其他员工的文字交付由工作站代存。执行时请勿同时手动编辑。日常沟通和 PM 协调仍使用个人工位。'
+      ? '正式任务各自在独立副本中执行，完成后合入 <code>Shared/Workspace</code>。请勿同时手动编辑。日常沟通和 PM 协调仍使用个人工位。'
       : '当前服务尚不支持此设置。请等运行中的任务结束后重启工作站。';
     return `<fieldset><legend>任务目录</legend>
       <label class="choice"><input type="checkbox" name="sharedWorkspace" aria-describedby="shared-workspace-hint"${p?.settings?.sharedWorkspace===true?' checked':''}${supported?'':' disabled'}>正式任务使用共享工作区</label>
@@ -173,7 +194,7 @@ const peopleUI = (() => {
           </div>
           <small id="folder-hint">留空使用默认位置，也可以填写绝对路径。工作站会在其中新建以项目 UUID 命名的文件夹。</small>
         </div>
-        ${workspaceChoice()}
+        ${workspaceChoice()}${waveControls()}
       </fieldset>
       <fieldset class="people-step" disabled hidden>
         <p class="people-note">请为「<strong data-project-name></strong>」创建首任 PM。岗位模板只决定工作职责。</p>
@@ -203,7 +224,7 @@ const peopleUI = (() => {
   }
   function projectValues(f) {
     return {projectId,name:read(f,'name'),description:read(f,'description'),pmId:read(f,'pmId'),
-      settings:Object.fromEntries([...Object.keys(settings),'sharedWorkspace'].map(k=>[k,f.elements[k].checked]))};
+      settings:{...waveValues(f),...Object.fromEntries([...Object.keys(settings),'sharedWorkspace'].map(k=>[k,f.elements[k].checked]))}};
   }
   let unsavedSettings;
   $('#dialog').addEventListener('close',()=>{ unsavedSettings=undefined; });
@@ -214,7 +235,7 @@ const peopleUI = (() => {
       <div class="actions">${button('project-rules','项目规范'+(pending()?` · ${pending()} 待审批`:''))}${button('role-templates','岗位模板')}</div>
       ${button('project-folder','打开项目文件夹','','small quiet')}</div>
       ${projectFields(p)}
-      ${workspaceChoice(p)}
+      ${workspaceChoice(p)}${waveControls(p)}
       ${field('项目经理（PM）',`<select name="pmId" required>${pmOptions(p.pmId,workers())}</select>`)}
       <div data-transfer ${p.pmId===project().pmId?'hidden':''}>${handover()}</div>
       ${p.blockedReason?`<div class="people-note alert">${e(p.blockedReason)} ${button('worker-configure','设置 PM 模型',project().pmId)}</div>`:
@@ -345,6 +366,7 @@ const peopleUI = (() => {
     if(target.matches('.people [name=query],.people [name=kindFilter]')) search(target.closest('.people'));
   });
   $('#dialog').addEventListener('change',({target})=>{
+    if(target.name==='unlimitedWaves') target.form.elements.maxWaves.disabled=target.checked;
     if(target.matches('.people [name=pmId]')) {
       target.form.querySelector('[data-transfer]').hidden=target.value===project().pmId;
     }
@@ -416,10 +438,11 @@ const peopleUI = (() => {
         if(!f.querySelector('.people-step').hidden) {
           if(!name) throw new Error('请填写项目名称。');
           if(baseDir && !/^(?:[a-zA-Z]:[\\/]|[\\/])/.test(baseDir)) throw new Error('请填写项目存放位置的绝对路径。');
+          waveValues(f);
           step(f,1);
           break;
         }
-        const settings={sharedWorkspace:f.elements.sharedWorkspace.checked};
+        const settings={...waveValues(f),sharedWorkspace:f.elements.sharedWorkspace.checked};
         await send('project.create',{name,description:value('description'),baseDir,settings,pm:workerValues(f,true)},'项目已创建',p=>{
           projectId=p.id;
           tab='workers';meetingId=newRoom;taskId='';

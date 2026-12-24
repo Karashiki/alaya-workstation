@@ -6,7 +6,7 @@ import { directorySummary, toolPlan } from './gemini-tools.mjs';
 
 const profiles=new Set(['standard','development','testing']);
 const modes=new Set(['auto','strict','files']);
-const budgets=new Set(['auto','standard','long']);
+const budgets=new Set(['auto','standard','long','fixed','smart-limit']);
 const simpleTest=/^(?:npm (?:test|run test)|node --test|dotnet test|pytest)$/;
 const simpleBuild=/^(?:npm run build|dotnet build)$/;
 const unity=/^(?:Unity(?:\.exe)?|"[A-Za-z]:\\[\w .\\-]+\\Unity\.exe") -batchmode(?: -quit)? -projectPath \. (?:-runTests -testPlatform (?:EditMode|PlayMode)(?: -testResults [\w-]+\.xml)?|-executeMethod [a-zA-Z_][\w.]*) (?:-logFile [\w-]+\.log)$/i;
@@ -20,18 +20,25 @@ function trustedCommand(line,profile) {
 // Settings are controlled only by the employee form. A role description,
 // document, assignment or model reply never grants a tool permission.
 export function workerPolicy(engine,data,current={}) {
-  if(isApi(engine)) return {};
+  const timeBudget=data.timeBudget===undefined ? current.timeBudget ?? 'auto' : data.timeBudget;
+  if(!budgets.has(timeBudget)) throw new Error('请选择有效的执行时限');
+  const timer={timeBudget};
+  if(['fixed','smart-limit'].includes(timeBudget)) {
+    const value=data.limitMinutes===undefined?current.limitMinutes:data.limitMinutes;
+    if(!Number.isSafeInteger(value) || value<1 || value>Math.floor(Number.MAX_SAFE_INTEGER/60000))
+      throw new Error('最长执行时间必须是有效的正整数分钟');
+    timer.limitMinutes=value;
+  } else if(current.limitMinutes!==undefined) timer.limitMinutes=undefined;
+  if(isApi(engine)) return timeBudget==='auto' && !current.timeBudget?{}:timer;
   if(!nativeSession(engine)) {
     const cliWorkspace=data.cliWorkspace ?? current.cliWorkspace ?? false;
     if(typeof cliWorkspace!=='boolean' || (cliWorkspace && !getEngine(engine)?.workspace)) throw new Error('此驱动不支持该工程权限设置');
-    return {cliWorkspace};
+    return {cliWorkspace,...(timeBudget==='auto' && !current.timeBudget?{}:timer)};
   }
-  const timeBudget=data.timeBudget===undefined ? current.timeBudget ?? 'auto' : data.timeBudget;
-  if(!budgets.has(timeBudget)) throw new Error('请选择有效的执行时限');
   // Only an explicit per-employee opt-out disables the terminal sandbox.
   const terminalSandbox=data.terminalSandbox===undefined ? current.terminalSandbox!==false : data.terminalSandbox;
   if(typeof terminalSandbox!=='boolean') throw new Error('终端沙箱设置必须为开启或关闭');
-  if(engine==='codex') return {timeBudget,terminalSandbox};
+  if(engine==='codex') return {...timer,terminalSandbox};
   const executionMode=data.executionMode===undefined ? current.executionMode ?? 'auto' : data.executionMode;
   if(!modes.has(executionMode)) throw new Error('请选择有效的 Gemini 执行策略');
   const toolProfile=data.toolProfile===undefined ? current.toolProfile ?? 'standard' : data.toolProfile;
@@ -44,17 +51,14 @@ export function workerPolicy(engine,data,current={}) {
   if(lines.some(line=>!trustedCommand(line,toolProfile))) {
     throw new Error('请仅填写支持的完整测试或构建命令，测试岗位不能授权构建。具体格式见使用说明。');
   }
-  return {timeBudget,executionMode,terminalSandbox,toolProfile,allowedCommands:[...new Set(lines)]};
+  return {...timer,executionMode,terminalSandbox,toolProfile,allowedCommands:[...new Set(lines)]};
 }
 
-export function budgetMinutes(worker,run) {
-  if(isApi(worker.engine)) return;
+export function budgetMinutes(worker) {
   if(worker.timeBudget==='long') return 60;
   if(worker.timeBudget==='standard') return 30;
-  const production=['work','room-work','handoff','room-review'].includes(run.kind);
-  const large=run.shared || worker.toolProfile==='development' ||
-    /构建|编译|打包|开发|实现.{0,8}(?:程序|工程)|\b(?:unity|unreal|build|compile)\b/i.test(run.displayPrompt || run.prompt || '');
-  return production && large ? 60 : 30;
+  if(['fixed','smart-limit'].includes(worker.timeBudget)) return worker.limitMinutes;
+  return null;
 }
 
 const target=dir=>dir.split(path.sep).join('/');

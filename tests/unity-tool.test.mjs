@@ -199,6 +199,33 @@ test('审批期间替换副本，会在启动编辑器前被拒绝',async t=>{
   assert.equal(readFileSync(join(f.workspace,'Assets/test.cs'),'utf8'),'original')
 })
 
+test('不同员工可同时准备构建，审批后依次使用 Unity 编辑器',async t=>{
+  const release=Promise.withResolvers()
+  let busy=0,peak=0
+  const f=fixture(t,{async agent(o) {
+    const result=await o.unityBuild({})
+    assert.ok(result.ok,result.error)
+    return {text:'构建成功'}
+  },async build({outputDir}) {
+    peak=Math.max(peak,++busy)
+    await release.promise
+    put(outputDir,'Test.exe','new')
+    busy--
+    return {ok:true,executable:'Test.exe',exitCode:0}
+  }})
+  const w=f.act('worker.create',{projectId:f.p.id,name:'开发二',role:'制作工程',engine:'codex',toolProfile:'development'})
+  const first=f.start(),second=f.act('chat.send',{workerId:w.id,text:'构建',mode:'new'})
+  try {
+    await until(()=>f.approvals().length===2,'两个构建未同时进入审批')
+    for(const approval of f.approvals()) f.resolve(approval,true)
+    await until(()=>f.builds.length && f.store.rows('events').some(e=>e.text.includes('等待其他构建释放')),'没有等待编辑器')
+    assert.equal(f.builds.length,1)
+  } finally {release.resolve()}
+  for(const run of [first,second]) assert.equal((await f.done(run.id)).status,'completed')
+  assert.equal(peak,1)
+  assert.equal(f.builds.length,2)
+})
+
 test('已批准的构建中途取消，先停止编辑器再回滚当前任务',async t=>{
   let stopped=false
   const f=fixture(t,{async agent(o) {
@@ -208,7 +235,8 @@ test('已批准的构建中途取消，先停止编辑器再回滚当前任务',
   },async build({signal,projectDir}) {
     await new Promise(done=>signal.addEventListener('abort',done,{once:true}))
     await delay(20)
-    stopped=existsSync(projectDir) && readFileSync(join(f.workspace,'Assets/test.cs'),'utf8')==='修改'
+    stopped=existsSync(projectDir) && readFileSync(join(projectDir,'Assets/test.cs'),'utf8')==='修改' &&
+      readFileSync(join(f.workspace,'Assets/test.cs'),'utf8')==='original'
     return {ok:false,error:'取消'}
   }})
   const run=f.start()

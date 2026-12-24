@@ -588,3 +588,26 @@ test('项目任务树支持嵌套、排序、归档、恢复与旧记录接续�
   assert.equal(rows('runs').length,2);
   assert.throws(()=>act('meeting.open',{projectId,text:'错误',memberIds:[pm.id]}),/PM 常驻/);
 });
+
+test('原工位验收后从归档接续，文本交付和后续验收保留在同一历史中',async t=>{
+  const ctx=fixture(t,async(_,n)=>({text:'完成版本'+n}));
+  const {project,act,chat,get,calls,done}=ctx;
+  const {taskId}=chat('编写说明',{mode:'new'});
+  await done();
+  const first=act('task.complete',{taskId}).deliveries[0];
+  const edit=op=>act('task.tree',{projectId:project.id,op,key:'desk-'+taskId,revision:get('projects',project.id).taskTree?.revision||0});
+  if(!get('tasks',taskId).archivedAt) edit('archive');
+  const {meetingId}=edit('restore');
+  const room=()=>get('meetings',meetingId);
+  assert.equal(room().originTaskId,taskId);
+  assert.equal(calls.length,1);
+  assert.equal(room().entries.find(e=>e.id===first.reportEntryId).text,'完成版本1');
+  act('meeting.say',{meetingId,text:'再写一版'});
+  await done();
+  act('meeting.accept',{meetingId,revision:room().revision});
+  const history=get('tasks',room().taskId).deliveries;
+  assert.deepEqual(history[0],first);
+  assert.equal(history[1].number,2);
+  assert.equal(room().entries.find(e=>e.id===history[1].reportEntryId).text,'完成版本2');
+  assert.deepEqual(history[1].artifactIds,room().resultArtifactIds);
+});

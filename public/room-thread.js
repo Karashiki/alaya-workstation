@@ -92,7 +92,7 @@ function roomMonitor(m) {
   if(m.adjustmentId) return state('busy','正在调整分工','正在处理你追加的要求。');
   if(active.length) {
     const running=active.filter(r=>r.status==='running');
-    if(!running.length) return state('busy','排队中','工位空闲后会自动开始。');
+    if(!running.length) return state('busy','排队中',active.find(r=>r.queueReason)?.queueReason || '工位空闲后会自动开始。');
     const first=running[0];
     if(first.roomRole==='coordinator') return state('busy','协调中',workerName(first.workerId)+' 正在安排下一步。');
     const who=workerName(first.workerId)+(running.length>1?' 等 '+running.length+' 人':'');
@@ -112,6 +112,7 @@ function roomMonitor(m) {
     return state('error','任务受阻','请检查项目经理设置。','project-settings','项目设置');
   if(m.coordinationError) return state('error','协调中断','已有成果已保留，请重试协调。','rt-coordination','去重试');
   if(m.status==='clarify') {
+    if(m.reopened) return state('attention','进行中','任务已恢复，发送下一步要求后继续。','rt-reply','追加要求');
     const findings=Object.values(m.reviews||{});
     if(findings.some(r=>r.verdict==='missing')) return state('attention','等你补充资料','按审阅意见补齐缺项后发送。','rt-reply','去补充');
     if(findings.some(r=>r.verdict==='blocked')) return state('attention','等待复测','环境恢复后，请回复并要求复测。','rt-reply','去回复');
@@ -165,7 +166,7 @@ const roomThread=(()=>{
     const usage=['review','completed'].includes(m.status)?button('room-usage','生成用量报告',m.id,'small usage-trigger','aria-haspopup="dialog"'):'';
     const progress=m.status!=='completed' && !returnedToOwner(m) && !byId('projects',projectId)?.blockedReason
       ?button('room-progress','查看进度',m.id,'small','title="查询当前执行记录，不调用模型，也不会发送草稿"'):'';
-    return `<h2>${title}</h2><div class="actions room-tools">${progress}${usage}${taskTree.archiveButton(m)}</div>`;
+    return `<h2>${title}</h2><div class="actions room-tools">${progress}${usage}${deliveryButton(m.taskId)}${taskTree.archiveButton(m)}</div>`;
   }
   function editTitle() {
     const m=view.m;

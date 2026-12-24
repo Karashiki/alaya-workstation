@@ -1,5 +1,7 @@
+import { unityBuildSession } from './unity-tool.mjs';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { createReadStream, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { basename, extname, join, resolve } from 'node:path';
@@ -13,6 +15,7 @@ import { repositoryName } from './sync-git.mjs';
 import { runAgent, agentAvailability } from './agents.mjs';
 import { modelCatalog } from './models.mjs';
 import { streamZip } from './zip.mjs';
+import { discoverTools, toolError, loadTool, executeToolCommand } from './project-tools.mjs';
 import { loadRuntimeConfig, runWorkstation } from './lifecycle.mjs';
 import * as desktop from './folders.mjs';
 import { measureMeeting, usageCsv, childUsageCsv } from './meeting-usage.mjs';
@@ -21,6 +24,7 @@ import { analyzeUsage, usageMarkdown } from './usage-report.mjs';
 const root = fileURLToPath(new URL('.',import.meta.url));
 const publicFiles = new Set(['/index.html','/brand.svg','/style.css','/app.js','/attachments.js','/people.js','/people.css','/conversations.js','/conversations.css','/usage.js','/usage.css','/library.js','/library.css','/albums.js','/image-tags.js','/image-tags.css','/room-thread.js','/room-thread.css','/room-lists.js','/room-lists.css']);
 publicFiles.add('/task-tree.js');
+publicFiles.add('/project-tools.js');
 publicFiles.add('/sync.js');
 publicFiles.add('/sync.css');
 publicFiles.add('/updates.js');
@@ -45,6 +49,16 @@ const json = (res,status,data) => {
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});
   res.end(JSON.stringify(data));
 };
+async function toolBytes(req) {
+  const parts=[];
+  let length=0;
+  for await(const chunk of req) {
+    length+=chunk.length;
+    if(length>32*1024*1024) throw new InputError('工具写入超过 32 MiB',413);
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts);
+}
 async function getBody(req) {
   if(req.headers['content-type']?.split(';')[0].toLowerCase()!=='application/json') throw new InputError('请使用 JSON 请求',415);
   const parts=[]; let length=0;
@@ -133,17 +147,18 @@ function desktopCollections(store) {
 }
 
 export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.SWORLD_DATA_DIR || join(root,'.studio'),agent=runAgent,availability=agentAvailability,
-  pickFolder=desktop.pickFolder,openFolder=desktop.openFolder,syncOptions,updateOptions,onUpdateStop}={}) {
+  pickFolder=desktop.pickFolder,openFolder=desktop.openFolder,unityEditor,syncOptions,updateOptions,onUpdateStop}={}) {
   const store=createStore(resolve(dataDir));
   let sync, studio;
   try {
     sync=createProjectSync(store,resolve(dataDir),syncOptions);
-    studio=createStudio(store,{runAgent:agent,availability,syncGate:sync.gate});
+    studio=createStudio(store,{runAgent:agent,availability,unityEditor,syncGate:sync.gate});
     sync.start(studio);
   } catch(error) {store.close(); throw error;}
   const readUsage=createUsageReader(store);
   const collections=desktopCollections(store);
   const instance=randomUUID();
+  const toolGrants=new Map();
   let picker,downloads=0;
   const updates=createUpdates({root,dataDir,instance,studio,store,sync,port:()=>server.address()?.port,
     stop:onUpdateStop,canClose:()=>!picker && !downloads,...updateOptions});
@@ -157,6 +172,133 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
       res.setHeader('X-Content-Type-Options','nosniff');
       res.setHeader('Referrer-Policy','no-referrer');
       res.setHeader('Content-Security-Policy',appPolicy);
+      const toolRoute=/^\/api\/projects\/([\w-]+)\/tools(?:\/([\w-]+)\/([a-z][a-z0-9-]{0,47}\.html))?$/.exec(url.pathname);
+      if(req.method==='POST' && toolRoute) {
+        // Sandboxed tool frames have opaque origins. Only the workstation page
+        // can approve an exact revision and keep its capability out of the frame.
+        if(req.headers.origin!=='http://'+host || req.headers['sec-fetch-site']!=='same-origin') {
+          throw new InputError('仅允许工作站页面操作工具',403);
+        }
+        const [,id,owner,file]=toolRoute;
+        const action=req.headers['x-tool-action'],token=req.headers['x-tool-grant'];
+        if(action==='revoke') {
+          store.toolPermissions.revoke(id,owner,file);
+          for(const [key,item] of toolGrants) {
+            if(item.project!==id || (file && item.path!==url.pathname)) continue;
+            toolGrants.delete(key);
+            item.controller.abort();
+          }
+          return json(res,200,{});
+        }
+        if(!file) throw new InputError('未指定工具',400);
+        const grant=toolGrants.get(token);
+        const opening=action==='approve' || action==='resume';
+        if(!opening && (!grant || grant.path!==url.pathname || grant.expires<=Date.now())) {
+          throw new InputError('工具未授权或授权已过期，请重新打开',403);
+        }
+        if(action==='close') {
+          toolGrants.delete(token);
+          grant.controller.abort();
+          return json(res,200,{});
+        }
+        const bytes=action==='write'?await toolBytes(req):null;
+        let tool;
+        try { tool=await loadTool(store,id,owner,file); }
+        catch(err) {
+          if(!opening) grant.controller.abort();
+          throw new InputError('工具无法加载 · '+toolError(err),404);
+        }
+        if(updates.pending) throw new InputError('工作站准备重启，请稍候',409);
+        if(opening) {
+          if(req.headers['x-tool-version']!==tool.version) throw new InputError('工具已更新，请重新授权',409);
+          if(action==='resume' && store.toolPermissions.get(id,owner,file)!==tool.fingerprint) {
+            throw new InputError('授权已撤销或工具已变更，请重新打开',403);
+          }
+          for(const [key,item] of toolGrants) if(item.expires<=Date.now()) { item.controller.abort(); toolGrants.delete(key); }
+          if(toolGrants.size>=128) throw new InputError('打开的工具过多',409);
+          const key=randomUUID();
+          if(action==='approve' && req.headers['x-tool-remember']==='yes') {
+            store.toolPermissions.save(id,owner,file,tool.fingerprint);
+          }
+          toolGrants.set(key,{project:id,path:url.pathname,version:tool.version,expires:Date.now()+8*3600000,controller:new AbortController()});
+          return json(res,200,{key});
+        }
+        if(grant.version!==tool.version || grant.controller.signal.aborted) {
+          grant.controller.abort();
+          throw new InputError('工具已变化，请重新授权',409);
+        }
+        const target=url.searchParams.get('target');
+        if(action==='build' || action==='status') {
+          if(!tool.info.unityBuild) throw new InputError('工具未声明 Unity 构建',403);
+          if(action==='build') {
+            if(grant.job?.status==='running') throw new InputError('构建已在运行',409);
+            const job=grant.job={taskId:randomUUID(),status:'running',started:Date.now(),message:'正在准备构建'};
+            const checkToolGrant=async()=>{
+              const current=await loadTool(store,id,owner,file);
+              return current.version===grant.version && !grant.controller.signal.aborted && grant.expires>Date.now();
+            };
+            studio.runProjectTool(id,grant.controller.signal,async signal=>{
+              const build=unityBuildSession({workspace:store.sharedWorkspace(id),projectName:store.get('projects',id).name,
+                workerName:tool.info.name,signal,editorDriver:unityEditor,checkToolGrant,onEvent:message=>{job.message=message;},
+                async logPublication(detail) {
+                  const name='unity-publish-'+job.taskId+'.json';
+                  const record={time:new Date().toISOString(),projectId:id,taskId:job.taskId,elapsedMs:Date.now()-job.started,...detail};
+                  await writeFile(join(dataDir,name),JSON.stringify(record,null,2),{flag:'wx',mode:0o600});
+                  return name;
+                }});
+              try { return await build.invoke({}); }
+              finally { await build.close(); }
+            }).catch(err=>({ok:false,error:err instanceof InputError?err.message:'构建已中止'}))
+              .then(result=>Object.assign(job,result,{ended:Date.now(),status:result.ok?'succeeded':'failed',
+                message:result.ok?'构建完成 · '+result.output:result.error}));
+          } else if(!grant.job || grant.job.taskId!==target) throw new InputError('找不到本次工具的构建',404);
+          const job=grant.job;
+          return json(res,200,{...job,elapsedMs:(job.ended || Date.now())-job.started});
+        }
+        if(action==='zip' || action==='transfer') {
+          if(!tool.info.downloadZip) throw new InputError('工具未声明 ZIP 下载',403);
+          if(action==='zip') {
+            if(grant.zip?.status==='sending') throw new InputError('正在下载',409);
+            try {
+              if(!target || !store.workspaceFolder(id,target).entries.length) throw new Error();
+            } catch { throw new InputError('请选择可浏览的工程子目录',400); }
+            grant.zip={ticket:randomUUID(),target,expires:Date.now()+60000,status:'waiting'};
+          } else if(!grant.zip || grant.zip.ticket!==target) throw new InputError('下载已失效',404);
+          const zip=grant.zip;
+          if(zip.status==='waiting' && zip.expires<=Date.now()) throw new InputError('浏览器未启动下载，请检查下载权限',408);
+          return json(res,200,{ticket:zip.ticket,status:zip.status,error:zip.error});
+        }
+        if(action==='list' || action==='read') {
+          if(!tool.info.workspace) throw new InputError('未授权读取工程',403);
+          try {
+            if(action==='list') return json(res,200,store.workspaceFolder(id,target || ''));
+            const {file:handle}=await store.openWorkspaceFile(id,target);
+            try {
+              if(grant.controller.signal.aborted) throw new Error();
+              if((await handle.stat()).size>32*1024*1024) throw new Error();
+              const cancel=()=>res.destroy();
+              grant.controller.signal.addEventListener('abort',cancel,{once:true});
+              try { return await sendFile(req,res,handle,target,'application/octet-stream',true); }
+              finally { grant.controller.signal.removeEventListener('abort',cancel); }
+            } finally { await handle.close(); }
+          } catch { throw new InputError('无法读取该路径或文件超过 32 MiB',400); }
+        }
+        const command=tool.info.commands.find(c=>c.id===target);
+        if(!(action==='write' && tool.info.writes.includes(target) || action==='run' && command)) {
+          throw new InputError('工具未声明此操作',403);
+        }
+        const disconnected=new AbortController();
+        res.once('close',()=>disconnected.abort());
+        const signal=AbortSignal.any([grant.controller.signal,disconnected.signal]);
+        const result=await studio.runProjectTool(id,signal,async active=>{
+          if(action==='write') {
+            try { return store.writeToolFile(id,target,bytes); }
+            catch { throw new InputError('无法写入该工程文件，请检查路径、链接和权限',400); }
+          }
+          return executeToolCommand(command,store.sharedWorkspace(id),active);
+        });
+        return json(res,200,result);
+      }
       if(req.method==='GET' && url.pathname==='/api/health') return json(res,200,{version:VERSION,pid:process.pid});
       if(req.method==='POST' && url.pathname==='/api/action') {
         if(req.headers.origin && req.headers.origin!=='http://'+host) throw new InputError('不允许跨站操作',403);
@@ -208,7 +350,7 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
       }
       if(!['GET','HEAD'].includes(req.method)) throw new InputError('请求方式无效',405);
       if(url.pathname==='/api/updates') return json(res,200,await updates.state());
-      if(/\.zip$|^\/api\/(artifacts|preview)\//.test(url.pathname) || url.pathname.endsWith('/workspace/file')) {
+      if((toolRoute && url.searchParams.has('download')) || /\.zip$|^\/api\/(artifacts|preview)\//.test(url.pathname) || url.pathname.endsWith('/workspace/file')) {
         if(updates.pending) throw new InputError('工作站准备重启，请稍候',409);
         downloads++;
         res.once('close',()=>{downloads--;});
@@ -259,6 +401,51 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
         const type=mime[extname(name).toLowerCase()] || (a.kind==='text' && !preview?'text/plain; charset=utf-8':'application/octet-stream');
         return await sendFile(req,res,file,name,type,download || type==='application/octet-stream');
       }
+      if(toolRoute) {
+        const [,id,owner,file]=toolRoute;
+        if(!store.get('projects',id)) throw new InputError('找不到项目',404);
+        if(!file) return json(res,200,await discoverTools(store,id));
+        let tool;
+        try { tool=await loadTool(store,id,owner,file); }
+        catch(err) { throw new InputError('工具无法加载 · '+toolError(err),404); }
+        if(url.searchParams.has('download')) {
+          const ticket=url.searchParams.get('download');
+          const grant=[...toolGrants.values()].find(g=>g.path===url.pathname && g.zip?.ticket===ticket);
+          if(req.method!=='GET' || req.headers['sec-fetch-site']!=='same-origin' || !tool.info.downloadZip ||
+              !grant || grant.version!==tool.version || grant.expires<=Date.now() || grant.zip.status!=='waiting' ||
+              grant.zip.expires<=Date.now()) throw new InputError('下载链接已失效',403);
+          const zip=grant.zip;
+          zip.status='sending';
+          try {
+            await studio.runProjectTool(id,grant.controller.signal,async signal=>{
+              const {workspaceRoot,files}=store.toolArchive(id,zip.target);
+              if(!files.length) throw new InputError('目录内没有可下载文件',404);
+              const cancel=()=>res.destroy();
+              signal.addEventListener('abort',cancel,{once:true});
+              try {
+                res.setHeader('Content-Disposition',disposition('attachment',zip.target.split('/').at(-1)+'.zip'));
+                await streamZip(res,files,{workspaceRoot,compress:true});
+              } finally { signal.removeEventListener('abort',cancel); }
+            });
+            zip.status='sent';
+          } catch(err) {
+            zip.status='failed';
+            zip.error=err instanceof InputError?err.message:'压缩下载失败，请检查文件是否变更或下载已取消';
+            if(!res.headersSent && !res.destroyed) {
+              res.removeHeader('Content-Disposition');
+              res.writeHead(204).end();
+            }
+          }
+          return;
+        }
+        const version=url.searchParams.get('version');
+        if(!version) return json(res,200,{...tool.info,version:tool.version,cwd:store.sharedWorkspace(id),
+          authorized:store.toolPermissions.get(id,owner,file)===tool.fingerprint});
+        if(version!==tool.version) throw new InputError('工具已更新，请重新打开',409);
+        res.setHeader('Content-Type','text/html; charset=utf-8');
+        res.setHeader('Content-Security-Policy',"sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+        return res.end(tool.html);
+      }
       const browser=/^\/api\/projects\/([\w-]+)\/workspace(?:\/(file|images))?$/.exec(path);
       if(browser) {
         const [,projectId,view]=browser;
@@ -285,12 +472,30 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
           throw new InputError('工作区文件或目录不可用',404);
         }
       }
+      const delivery=/^\/api\/projects\/([\w-]+)\/deliveries\/([\w-]+)\/([\w-]+)\.zip$/.exec(path);
+      if(delivery) {
+        const [,projectId,taskId,id]=delivery;
+        const task=store.get('tasks',taskId);
+        const record=task?.projectId===projectId && task.deliveries?.find(d=>d.id===id);
+        if(!record?.fileCount || record.artifactIds?.length!==record.fileCount)
+          throw new InputError('该次交付没有可用的完整快照',404);
+        const files=record.artifactIds.map(key=>{
+          const a=store.get('artifacts',key);
+          if(!a?.adopted || a.deleted || a.projectId!==projectId)
+            throw new InputError('交付快照文件不可用',404);
+          return {name:a.runId+'/'+a.name,path:store.file(key)};
+        });
+        res.setHeader('Content-Disposition',disposition('attachment','交付-'+taskId+'-v'+record.number+'.zip'));
+        res.setHeader('Content-Type','application/zip');
+        if(req.method==='HEAD') return res.end();
+        return await streamZip(res,files);
+      }
       const progress=/^\/api\/projects\/([\w-]+)\/progress\/([\w-]+)\.zip$/.exec(path);
       if(progress) {
         const run=store.get('runs',progress[2]);
         if(!run || run.projectId!==progress[1]) throw new InputError('找不到该项目的执行记录',404);
         const files=store.progressFiles(run);
-        if(!files.length) throw new InputError('这次超时没有可下载的阶段文件',404);
+        if(!files.length) throw new InputError('本次执行没有可下载的阶段文件',404);
         res.setHeader('Content-Disposition',disposition('attachment','阶段成果-'+run.id+'.zip'));
         res.setHeader('Content-Type','application/zip');
         if(req.method==='HEAD') return res.end();
@@ -326,6 +531,7 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
     }
   });
   const close=async()=>{
+    for(const grant of toolGrants.values()) grant.controller.abort();
     updates.close();
     picker?.abort();
     const stopping=sync.close();

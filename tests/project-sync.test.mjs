@@ -62,7 +62,7 @@ test('两台工作站通过 Git 双向交接，先等公司完工，再中断家
   const office=machine('office'),home=machine('home');
   const {id:projectId}=office.studio.action({action:'project.create',name:'交接测试',pm:lead,settings:{sharedWorkspace:true}});
   const {id:workerId}=office.studio.action({action:'worker.create',projectId,name:'程序',role:'开发',engine:'codex'});
-  const start=(app,text)=>app.studio.action({action:'chat.send',workerId,mode:'new',text});
+  const start=(app,text)=>app.studio.action({action:'chat.send',workerId,mode:'new',text:text+' progress.md'});
   const state=app=>app.sync.state().projects.find(p=>p.projectId===projectId);
   const refresh=app=>app.sync.action({action:'sync.refresh',projectId});
   const request=(app,mode)=>app.sync.action({action:'sync.request',projectId,mode,autoTake:true,autoResume:false});
@@ -111,7 +111,9 @@ test('两台工作站通过 Git 双向交接，先等公司完工，再中断家
   await home.sync.action({action:'sync.resume',projectId});
   await until(()=>secondSignal,'家里未能恢复等待的任务');
   const third=start(home,'完成后续工作');
-  assert.equal(progress(home),'家里尚未交付的草稿');
+  assert.equal(progress(home),'公司已交付');
+  const draft=home.store.runDir(home.store.get('runs',second.id));
+  assert.equal(readFileSync(join(draft,'progress.md'),'utf8'),'家里尚未交付的草稿');
   await request(office,'stop');
   await refresh(home);
   await until(home.studio.idle,'家里执行未停止');

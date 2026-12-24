@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
 import test from 'node:test';
-import { crc32 } from 'node:zlib';
+import { crc32, inflateRawSync } from 'node:zlib';
 import { streamZip } from '../zip.mjs';
 
 async function zip(entries,options) {
@@ -23,6 +23,13 @@ test('ZIP directory identifies the nested Unicode entry, original bytes and CRC'
   const original = Buffer.alloc(300000, 0xc9);
   await writeFile(file, original);
   const name = '项目A/第一版/成片.mp4';
+  const packed=await zip([{name,path:file}],{compress:true});
+  const index=packed.readUInt32LE(packed.length-6);
+  assert.equal(packed.readUInt16LE(index+10),8);
+  const start=30+Buffer.byteLength(name),length=packed.readUInt32LE(index+20);
+  assert.ok(length<original.length);
+  assert.deepEqual(inflateRawSync(packed.subarray(start,start+length)),original);
+  assert.equal(packed.readUInt32LE(index+16),crc32(original));
   const data = await zip([{ name, path: file }]);
   const end = data.length - 22;
   assert.equal(data.readUInt32LE(end), 0x06054b50);

@@ -114,9 +114,17 @@ async function restore(job,receipt,current,previous,automatic=false) {
     if(!automatic) check(dataFormat(join(root,'version.mjs'))===dataFormat(versionFile),
       '项目数据格式已经改变，无法安全回退到旧程序。');
     db=new DatabaseSync(regular(join(dataDir,'studio.sqlite')),{readOnly:true});
-    const schema=sha(JSON.stringify([db.prepare('PRAGMA user_version').get(),
-      db.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all()]));
-    check(schema===plan.schema && db.prepare('PRAGMA quick_check').get().quick_check==='ok',
+    const version=db.prepare('PRAGMA user_version').get();
+    const objects=db.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all();
+    const fingerprint=rows=>sha(JSON.stringify([version,rows]));
+    const schema=fingerprint(objects);
+    // 0.4.0 adds a device-only table ignored by earlier versions. Preserve it
+    // and require the rest of the schema to match the backup exactly.
+    const permissions=objects.find(o=>o.type==='table' && o.name==='local_tool_permissions');
+    const additive=permissions?.sql.replace(/\s+/g,' ').trim()===
+      'CREATE TABLE local_tool_permissions ( project TEXT NOT NULL, owner TEXT NOT NULL, file TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(project,owner,file) )' &&
+      fingerprint(objects.filter(o=>o!==permissions))===plan.schema;
+    check((schema===plan.schema || additive) && db.prepare('PRAGMA quick_check').get().quick_check==='ok',
       '数据库结构发生变化或完整性检查失败，已阻止旧版打开当前数据。');
     check(!db.prepare("SELECT 1 FROM records WHERE collection='runs' AND json_extract(data,'$.status') IN ('running','waiting') LIMIT 1").get(),
       '有未完成的执行，请在原工作站检查任务。');
