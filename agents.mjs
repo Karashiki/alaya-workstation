@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import { open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { createInterface } from 'node:readline'
 import { allowedModel, engines, isApi, getEngine } from './providers.mjs'
 import { runProviderApi } from './provider-api.mjs'
 import { cliReady, runProviderCli } from './provider-cli.mjs'
@@ -56,7 +55,6 @@ function startCodex(cwd, onMessage) {
   const terminal = Promise.withResolvers()
   const exited = Promise.withResolvers()
   terminal.promise.catch(() => {})
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   let nextId = 0
   let closed = false
   let compactions = 0
@@ -83,7 +81,7 @@ function startCodex(cwd, onMessage) {
     if (closed || child.stdin.destroyed) throw new Error('Codex CLI 连接已关闭。')
     child.stdin.write(JSON.stringify(message) + '\n')
   }
-  lines.on('line', line => {
+  function receive(line) {
     try {
       const message = JSON.parse(line)
       if (!message.method && pending.has(message.id)) {
@@ -99,6 +97,28 @@ function startCodex(cwd, onMessage) {
     } catch (error) {
       finish(error)
     }
+  }
+
+  // Codex frames JSON by LF. readline also splits on U+2028 and U+2029,
+  // which are valid inside strings in both live output and replayed history.
+  // Decode UTF-8 across chunks and scan only new text, even for large resumes.
+  let partial = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('error', finish)
+  child.stdout.on('data', chunk => {
+    if (closed) return
+    let start = 0
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      // JSON.parse accepts the trailing CR of CRLF as whitespace.
+      receive(partial + chunk.slice(start, end))
+      partial = ''
+      if (closed) return
+      start = end + 1
+    }
+    partial += chunk.slice(start)
+  })
+  child.stdout.on('end', () => {
+    if (!closed && partial) receive(partial)
   })
 
   return {
@@ -122,7 +142,6 @@ function startCodex(cwd, onMessage) {
       }
     },
     async stop() {
-      lines.close()
       finish(new Error('Codex 会话已结束。'))
       child.stdin.end()
       // Closing stdio lets the app server tear down tools before being reaped.

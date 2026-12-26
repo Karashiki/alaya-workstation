@@ -80,6 +80,41 @@ test('Codex resumes an isolated thread, forwards approval and imports native ima
   assert.equal(await readFile(result.imagePaths[0], 'base64'), png)
 })
 
+test('Codex 保留历史命令输出和新回复中的 Unicode 行、段分隔符', async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'alaya-stdio-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  mockCli(t, String.raw`
+    import {createInterface} from 'node:readline'
+    import {setTimeout as delay} from 'node:timers/promises'
+    const threadId='existing-thread', turnId='new-turn', text='甲\u2028乙\u2029丙'
+    for await (const line of createInterface({input:process.stdin})) {
+      const {id,method}=JSON.parse(line)
+      if (method==='initialize' || method==='thread/unsubscribe') console.log(JSON.stringify({id,result:{}}))
+      if (method==='command/exec') console.log(JSON.stringify({id,result:{exitCode:0,stdout:'',stderr:''}}))
+      if (method==='thread/resume') {
+        const item={type:'commandExecution',aggregatedOutput:text}
+        console.log(JSON.stringify({id,result:{thread:{id:threadId,turns:[{items:[item]}]}}}))
+      }
+      if (method==='turn/start') {
+        const item={id:'final',type:'agentMessage',phase:'final_answer',text}
+        const frames=[
+          {id,result:{turn:{id:turnId}}},
+          {method:'item/completed',params:{threadId,turnId,item}},
+          {method:'turn/completed',params:{threadId,turnId,turn:{id:turnId,status:'completed'}}}
+        ]
+        const bytes=Buffer.from(frames.map(frame=>JSON.stringify(frame)).join('\r\n')+'\r\n')
+        const split=bytes.indexOf('\u2029')+1
+        process.stdout.write(bytes.subarray(0,split))
+        await delay(10)
+        process.stdout.write(bytes.subarray(split))
+      }
+    }
+  `)
+  const result = await runAgent({engine:'codex',cwd,threadId:'existing-thread',prompt:'继续',signal:AbortSignal.timeout(10000)})
+  assert.equal(result.threadId, 'existing-thread')
+  assert.equal(result.text, '甲\u2028乙\u2029丙')
+})
+
 test('unattended comic turns transmit the staged image and review schema and decline interactive approvals', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'alaya-art-review-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
