@@ -41,6 +41,29 @@ function fixture(t,agent=async()=>({text:'已完成'})){
     restart:async()=>{await close();open();},get studio(){return studio;}};
 }
 
+test('电脑操作默认按任务申请，只能在本机 Codex 员工设置中明确开启自动批准',async t=>{
+  const {act,project,pm,w,planner,get,restart}=fixture(t);
+  const configure=fields=>act('worker.configure',{workerId:w.id,...fields});
+  assert.equal(pm.computerUseAutoApprove,false);
+  assert.equal(w.computerUseAutoApprove,false);
+  assert.equal(planner.computerUseAutoApprove,undefined);
+  const trusted=act('worker.create',{projectId:project.id,name:'测试',role:'验收',engine:'codex',computerUseAutoApprove:true});
+  assert.equal(trusted.computerUseAutoApprove,true);
+  for(const value of ['true','false',1,0,{},null]) {
+    assert.throws(()=>configure({computerUseAutoApprove:value}),/自动批准电脑操作/);
+  }
+  assert.equal(configure({terminalSandbox:false}).computerUseAutoApprove,false);
+  assert.equal(configure({computerUseAutoApprove:true}).computerUseAutoApprove,true);
+  assert.equal(configure({terminalSandbox:true}).computerUseAutoApprove,true);
+  await restart();
+  assert.equal(get('workers',w.id).computerUseAutoApprove,true);
+  assert.equal(get('workers',pm.id).computerUseAutoApprove,false);
+  assert.equal(configure({computerUseAutoApprove:false}).computerUseAutoApprove,false);
+  configure({computerUseAutoApprove:true});
+  assert.equal(configure({engine:'gemini',computerUseAutoApprove:true}).computerUseAutoApprove,undefined);
+  assert.equal(configure({engine:'codex'}).computerUseAutoApprove,false);
+});
+
 test('未指定经理无法建项，配置异常时只开放管理，PM 离职必须交给可用的同项目员工',async t=>{
   const {project,act,pm,w,planner,ready,get,rows}=fixture(t);
   assert.throws(()=>act('project.create',{name:'无效',pm:{engine:'deepseek',name:'PM',deepseek:{baseUrl:'bad'}}}));

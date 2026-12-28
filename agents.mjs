@@ -14,6 +14,7 @@ import { withUserRestrictions } from './worker-policy.mjs'
 import { elapsed, firstTokenMs } from './run-timing.mjs'
 import { closeCodex } from './meeting-sessions.mjs'
 import { unityBuildTool } from './unity-tool.mjs'
+import { desktopApprovalPolicy, desktopRequest } from './computer-use.mjs'
 import { checkCodexRuntime, codexSandboxMode, codexSandboxStatus, isProvisioningFailure, runtimeUnavailable } from './codex-runtime.mjs'
 
 const noEvent = async () => {}
@@ -165,7 +166,8 @@ async function handleServerRequest({ id, method, params }, send, approve) {
     result = { permissions: allowed ? params.permissions : {}, scope: 'turn' }
   } else if (method === 'mcpServer/elicitation/request') {
     // A boolean consent cannot stand in for answers to an MCP form.
-    const needsInput = params.mode !== 'form' || Object.keys(params.requestedSchema?.properties || {}).length > 0
+    const needsInput = params._meta?.connector_id === 'computer-use' ||
+      params.mode !== 'form' || Object.keys(params.requestedSchema?.properties || {}).length > 0
     const allowed = !needsInput && await approve([params.serverName, params.message].filter(Boolean).join('\n'))
     result = { action: allowed ? 'accept' : 'decline', content: allowed ? {} : null }
   } else if (method === 'item/tool/requestUserInput') {
@@ -336,7 +338,7 @@ function environmentFailure(item) {
   if(/(?:chrome|chromium|msedge|browserType\.launch|浏览器|DevToolsActivePort|DevTools endpoint).{0,80}(?:启动失败|启动超时|无法启动|超时|timed? ?out|timeout|failed to (?:start|launch)|doesn't exist|not found)|failed to launch (?:the )?browser/i.test(diagnostic)) return '浏览器启动';
 }
 
-async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, onSteer, readOnly, terminalSandbox, workerId, meetingSession, onHealthProbe, onActivity, onTiming, unityBuild }) {
+async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, onSteer, readOnly, terminalSandbox, workerId, meetingSession, onHealthProbe, onActivity, onTiming, unityBuild }) {
   const start = performance.now()
   const timing = { toolCount:0, toolMs:0 }
   const tools = new Map()
@@ -369,7 +371,8 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   const {pool, roomId, topic, prefix, direct, history} = meetingSession || {}
   const sandbox = codexSandboxMode(readOnly, terminalSandbox)
   const canBuild = !readOnly && !art && typeof unityBuild === 'function'
-  const key = JSON.stringify([roomId, topic, workerId, directory, sandbox, unattended, settings, codexBinary(), process.env.CODEX_HOME, canBuild])
+  const canUseDesktop = !readOnly && !art && typeof approveComputerUse === 'function'
+  const key = JSON.stringify([roomId, topic, workerId, directory, sandbox, unattended, settings, codexBinary(), process.env.CODEX_HOME, canBuild, canUseDesktop])
   const warm = threadId && pool ? await pool.take(threadId, key, timing) : undefined
   timing.warm = Boolean(warm)
   if (warm) timing.sessionMode = 'warm'
@@ -396,6 +399,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     return remind(id,reason,'请立即收尾本批次。停止发起新的图片生成，保存并检查已有成套文件，汇报完成项、未完成项及续作位置，交由主持人派发下一批。',true)
   }
   let nativeBuild = canBuild && warm?.nativeBuild !== false
+  let desktopApi = canUseDesktop && warm?.desktopApi !== false
   const buildCalls = new Set()
   let building = false
   async function handleBuild({ id, params }, send) {
@@ -427,10 +431,43 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
       reply(result)
     }
   }
+  const desktopRequests = new Map()
+  function cancelDesktopRequests() {
+    for (const request of desktopRequests.values()) request.abort()
+    desktopRequests.clear()
+  }
+  async function handleDesktop({ id, params }, send) {
+    const target = desktopRequest(params)
+    const valid = () => desktopApi && target && submitting && !terminalSeen && !signal.aborted &&
+      params.threadId === threadId && !!params.turnId
+    const reply = accepted => send({id, result:{action:accepted ? 'accept' : 'decline', content:accepted ? {} : null}})
+    if (!valid()) return reply(false)
+    if (desktopRequests.has(id)) return
+    const controller = new AbortController()
+    desktopRequests.set(id, controller)
+    try {
+      // A server request can arrive before the turn/start response. A canceled
+      // or already resolved request must never authorize a later turn.
+      await notifications
+      const expected = await turnReady.promise
+      const current = () => valid() && params.turnId === expected && !controller.signal.aborted
+      const allowed = current() && await approveComputerUse(target, controller.signal)
+      if (!controller.signal.aborted && !client.closed) reply(current() && allowed === true)
+    } finally {
+      if (desktopRequests.get(id) === controller) desktopRequests.delete(id)
+    }
+  }
   function handleMessage(message, send) {
     const { method, params } = message
+    if (method === 'serverRequest/resolved' && params?.threadId === threadId) {
+      desktopRequests.get(params.requestId)?.abort()
+      return
+    }
     if (message.id != null) {
       if (method === 'item/tool/call') return handleBuild(message, send)
+      if (method === 'mcpServer/elicitation/request' && params?._meta?.connector_id === 'computer-use') {
+        return handleDesktop(message, send)
+      }
       // An approval must never escape into the next employee request.
       if (unattended || !submitting || signal.aborted) return handleServerRequest(message, send, denyApproval)
       if (!warm) return handleServerRequest(message, send, approve)
@@ -534,6 +571,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
         const ttft = params.turn.timeToFirstTokenMs
         if (Number.isSafeInteger(ttft) && ttft >= 0) timing.firstTokenMs = ttft
         terminalSeen = true
+        cancelDesktopRequests()
         if (building && !signal.aborted) {
           // Closing the connection lets the owner cancel the build. A meeting
           // retry could otherwise approve or publish a second copy.
@@ -552,6 +590,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   const aborted = Promise.withResolvers()
   aborted.promise.catch(() => {})
   function cancel() {
+    cancelDesktopRequests()
     if (activeTurn && threadId) {
       try { client.send({ id: 'interrupt', method: 'turn/interrupt', params: { threadId, turnId: activeTurn } }) } catch {}
     }
@@ -561,13 +600,19 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   // Resume and fork inherit the original thread's tools. Older servers can
   // still use the text protocol. Retry only an explicit option rejection.
   async function requestWithTools(method, defaults, extra) {
-    if (nativeBuild) {
+    // Granular MCP approvals require the experimental handshake even for
+    // projects that do not use Unity dynamic tools.
+    if (nativeBuild || (method === 'initialize' && desktopApi && unattended)) {
       try { return await client.request(method, {...defaults, ...extra}) }
       catch (error) {
         signal.throwIfAborted()
         if (![-32600, -32601, -32602].includes(error.rpcCode) || !/dynamic[_ ]?tools|experimental[_ ]?api/i.test(error.message)) throw error
+        if (method === 'initialize' && desktopApi && unattended) {
+          desktopApi = false
+          await onEvent('当前 Codex CLI 不支持单独开启电脑操作审批，本次连接不开放电脑操作')
+        }
+        if (nativeBuild) await onEvent('当前 Codex CLI 不支持原生构建工具，改用工作站文本协议')
         nativeBuild = false
-        await onEvent('当前 Codex CLI 不支持原生构建工具，改用工作站文本协议')
         signal.throwIfAborted()
       }
     }
@@ -596,7 +641,8 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     const threadStart = performance.now()
     rollout = warm?.rollout
     const modelOptions = await codexTurnSettings(client, directory, threadId, settings)
-    const options = { cwd: directory, sandbox, approvalPolicy: unattended ? 'never' : 'on-request', approvalsReviewer: 'user' }
+    const approvalPolicy = unattended ? (desktopApi ? desktopApprovalPolicy : 'never') : 'on-request'
+    const options = { cwd: directory, sandbox, approvalPolicy, approvalsReviewer: 'user' }
     if (modelOptions.model) options.model = modelOptions.model
     if (modelOptions.effort) options.config = { model_reasoning_effort: modelOptions.effort }
     let lostHistory = false
@@ -684,13 +730,14 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     throw error
   } finally {
     submitting = false
+    cancelDesktopRequests()
     turnReady.resolve(null)
     clearTimeout(batchTimer)
     signal.removeEventListener('abort', cancel)
     onSteer?.(null)
     onHealthProbe?.(null)
     const parked = reusable && !signal.aborted && acquiredId && pool?.park({
-      client, roomId, threadId:acquiredId, key, prefixHash, generation, sandboxType, rollout, workerId, topic, nativeBuild
+      client, roomId, threadId:acquiredId, key, prefixHash, generation, sandboxType, rollout, workerId, topic, nativeBuild, desktopApi
     })
     if (!parked) await closeCodex(client, acquiredId || warm?.threadId)
     // The last successful image can still be in the driver when the monitor
@@ -708,11 +755,11 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   }
 }
 
-export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onProgress, onHealthProbe, onTiming, unityBuild }) {
+export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, approveComputerUse, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onProgress, onHealthProbe, onTiming, unityBuild }) {
   signal.throwIfAborted()
   if (!prompt?.trim()) throw new Error('任务内容不能为空。')
   const settings = model !== undefined || reasoningEffort !== undefined ? normalizeModelSettings(engine, { model, reasoningEffort }) : undefined
-  if (engine === 'codex') return runCodex({ workerId, threadId, onSteer, readOnly, terminalSandbox, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, meetingSession, onActivity, onHealthProbe, onTiming, unityBuild })
+  if (engine === 'codex') return runCodex({ workerId, threadId, onSteer, readOnly, terminalSandbox, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, meetingSession, onActivity, onHealthProbe, onTiming, unityBuild })
   if (inputImages.length) throw new Error('当前图像输入需要 Codex CLI。')
   if (engine === 'gemini' && !art) {
     const options={readOnly,cwd,prompt,signal,onEvent,onDelta,onThread,outputSchema,...settings,

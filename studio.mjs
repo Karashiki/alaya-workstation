@@ -17,6 +17,7 @@ import { adjustmentSchema, passiveText } from './room-context.mjs';
 import { runClock } from './run-timing.mjs';
 import { buildReceipt, canBuildUnity, isUnityProject, unityBuildInstructions, unityBuildSession } from './unity-tool.mjs';
 import { createMeetingSessions } from './meeting-sessions.mjs';
+import { createDesktopAccess } from './computer-use.mjs';
 import { visualInputs } from './visual-inputs.mjs';
 import { modelCatalog, normalizeModelSettings } from './models.mjs';
 import { deepSeekConnections, deepSeekDefaults, testProvider } from './deepseek.mjs';
@@ -61,6 +62,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
   const add = (table, fields) => store.add(table, fields);
   const patch = (table, id, fields) => store.patch(table, id, fields);
   const event = (runId, text) => add('events', {runId, text: String(text).slice(0, 3000)});
+  const desktop=createDesktopAccess({store,askApproval,event});
   const workers = projectId => store.rows('workers').filter(w => w.projectId === projectId && !w.dismissedAt);
   const message = (run, role, content, fields={}) => add('messages', {projectId:run.projectId, workerId:run.workerId, runId:run.id, taskId:run.taskId, role, content,...fields});
   // true freezes the project. A set lets only the queue captured at the
@@ -111,6 +113,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       canDispatch(r,gate) && (!r.adjustment || rooms.isCurrent(r)));
   }
   function stopProject(projectId) {
+    desktop.forget(grant=>grant.projectId===projectId);
     runningTools.get(projectId)?.abort();
     // The caller freezes the gate before stopping. Keep each slot live
     // through CLI exit, Unity cleanup, and the rollback transaction.
@@ -123,6 +126,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     for(const w of workers(projectId)) meetingSessions.releaseWorker(w.id);
   }
   function wakeProject(projectId) {
+    desktop.forget(grant=>grant.projectId===projectId);
     if(!(syncGate(projectId) instanceof Set)) unsafeProjects.delete(projectId);
     queueMicrotask(pump);
   }
@@ -401,7 +405,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         patch('approvals',approval.id,{status:result ? 'approved' : 'rejected'});
         if (![...decisions.keys()].some(id=>row('approvals',id).runId===run.id)) {
           live.get(run.id)?.monitor?.resume();
-          setRun(run,'running');
+          if(store.get('runs',run.id)?.status==='waiting') setRun(run,'running');
         }
         resolve(result);
       });
@@ -509,10 +513,13 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       }
       // Never abbreviate access boundaries, instructions, selected evidence or review results.
       const direct=w.engine==='codex' && !run.roomId && !run.comicStep && (run.kind==='chat' || task && ['work','handoff'].includes(run.kind));
+      const desktopEnabled=w.engine==='codex' && !run.comicStep &&
+        ['work','handoff','room-work','room-review','chat'].includes(run.kind);
       const role=parts.filter(Boolean).join('\n\n');
       const prefix=w.engine==='codex' && run.roomId ? passiveText(role)+'\n\n' : direct?role+'\n\n':'';
       const history=recent.length?'本话题的近期历史，仅供恢复上下文：\n'+recent.join('\n').slice(-18000):'';
       if(direct && history) parts.push(history);
+      if(desktopEnabled) parts.push('仅在任务需要时使用 Computer Use。Windows 桌面应用优先使用官方 computer-use 技能的 node_repl 和 @oai/sky。仅操作任务指定的应用，先核对目标窗口与输入焦点，画面不符时停止操作。应用访问由工作站单独审批，被拒绝时不要改用脚本绕过。');
       if(/工具|插件|工具栏|工具库|tool\b|plugin\b/i.test([run.prompt,task?.brief,...recent.slice(-2)].join('\n'))) {
         if(filesAllowed) parts.push(toolInstructions);
         else parts.push('项目工具可由有工程权限的员工按工作站 ProjectTools 规范制作并自动注册，请在派工时明确要求制作项目工具。');
@@ -600,6 +607,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         update:fields=>patch('runs',run.id,fields),report:text=>event(run.id,text)});
       slot.monitor=monitor;
       const executionSignal=monitor.signal;
+      const approveComputerUse=desktopEnabled?desktop.forRun(run,executionSignal):undefined;
       if(canBuildUnity(run,w) && isUnityProject(cwd)) {
         unity=unityBuildSession({
           workspace:cwd,projectName:project.name,workerName:w.name,signal:executionSignal,editorDriver:unityEditor,
@@ -695,7 +703,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           prompt:current.filter(Boolean).join('\n\n'),signal:executionSignal,art:run.kind==='art',
           managedTimeout:true,onActivity:monitor.activity,onHealthProbe:monitor.health,onProgress:monitor.activity,
           ...(policy?{geminiSettings:policy.settings,readOnly:!!policy.contextOnly}:{}),
-          ...(codex?{inputImages:plan?.files || [...images],terminalSandbox:run.terminalSandbox!==false,onTiming:clock.onTiming}:{}),
+          ...(codex?{inputImages:plan?.files || [...images],terminalSandbox:run.terminalSandbox!==false,onTiming:clock.onTiming,approveComputerUse}:{}),
           ...(comic?{unattended:true,outputSchema:comicSchema(run.kind),inputImages:inputs.files}:{}),
           recoverFromTranscript:Boolean(task),...roomOptions,threadId,recoveryPrompt,
           onSteer:fn=>{monitor.steer(fn);desk.bind(run.id,fn);},
@@ -897,6 +905,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
         else if(run.roomId) desk.roomProgress(row('meetings',run.roomId));
       });
     } finally {
+      desktop.release(run.id);
       rejectPending(run.id);
       // A parked Codex process keeps its cwd open on Windows. A later run
       // resumes the saved thread with its own cwd and cannot reuse this process.
@@ -1231,6 +1240,9 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           reasoningEffort:data.reasoningEffort===undefined?current.reasoningEffort:data.reasoningEffort
         });
         const policy=policySettings(engine,data,current);
+        if(changed || (w.computerUseAutoApprove===true)!==(policy.computerUseAutoApprove===true)) {
+          desktop.forget(grant=>grant.workerId===w.id);
+        }
         if(changed && isApi(w.engine)) store.clearConnection(w.id);
         saveConnection({...w,engine},data.deepseek ?? (changed && isApi(engine)?{}:undefined));
         if(changed) resetSessions(w);
@@ -1239,7 +1251,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
           queueMicrotask(pump);
         }
         return patch('workers',w.id,{engine,...settings,...(changed?{
-          threadId:null,cliWorkspace:undefined,timeBudget:undefined,limitMinutes:undefined,terminalSandbox:undefined,
+          threadId:null,cliWorkspace:undefined,timeBudget:undefined,limitMinutes:undefined,terminalSandbox:undefined,computerUseAutoApprove:undefined,
           executionMode:undefined,toolProfile:undefined,allowedCommands:undefined
         }:{}),...policy});
       }
@@ -1512,6 +1524,11 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
     },
     action: (data,decision)=>store.tx(()=>{
       const result=act(data,decision);
+      if(['meeting.accept','task.complete','task.cancel','task.reopen'].includes(data.action)) {
+        const id=data.meetingId?store.get('meetings',data.meetingId)?.taskId:data.taskId;
+        desktop.forget(grant=>grant.taskId===id);
+      }
+      if(data.action==='worker.dismiss') desktop.forget(grant=>grant.workerId===data.workerId);
       if(['project.create','project.configure','worker.create','worker.dismiss','worker.profile'].includes(data.action)) {
         const id=result.projectId || result.id;
         const project=row('projects',id);
@@ -1569,7 +1586,7 @@ export function createStudio(store, {runAgent, availability, maxConcurrent = 4, 
       state.workers = state.workers.map(w=>({...w,dismissBlockedReason:dismissBlockedReason(w,staffing),
         ...(isApi(w.engine) ? {deepseek:deepseek.describe(w.id,ready,w.engine)} : {})}));
       state.projects=state.projects.map(p=>({...p,blockedReason:blockedReason(p,ready)}));
-      return {...state,...knowledge.state(),capabilities:{defaultMaxWaves,smartMonitor:true,deliveryHistory:true,taskTree:true,taskRename:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,sharedWorkspace:true,unityBuild:true},
+      return {...state,...knowledge.state(),capabilities:{defaultMaxWaves,smartMonitor:true,deliveryHistory:true,taskTree:true,taskRename:true,taskMembers:true,meetingTransfer:true,runtimePolicy:true,geminiExecutionModes:true,geminiTerminalSandbox:true,codexTerminalSandbox:true,codexComputerUse:true,sharedWorkspace:true,unityBuild:true},
         projectsRoot:store.projectsRoot,availability:ready,modelCatalog:catalog,deepseekDefaults:deepSeekDefaults(),
         providers:providerCatalog(deepSeekDefaults().baseUrl)};
     },

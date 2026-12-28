@@ -14,6 +14,7 @@ Object.assign(process.env,{HOME:dataDir,USERPROFILE:dataDir,CODEX_HOME:dataDir,
   AGY_BIN:join(dataDir,'no-agy'),CODEX_BIN:join(dataDir,'no-codex')});
 await writeFile(join(dataDir,'models_cache.json'),JSON.stringify({models:[{slug:'fixture'}]}));
 const review=Promise.withResolvers(), code=Promise.withResolvers();
+const desktopDecisions=[];
 let browser, tester, developer, codeSignal;
 const app=createServer({dataDir,availability:()=>({codex:true,gemini:true,deepseek:false}),
   agent:async args=>{
@@ -28,6 +29,12 @@ const app=createServer({dataDir,availability:()=>({codex:true,gemini:true,deepse
       throw Object.assign(new Error('需要工具确认'),{code:'permission',permissionDenied:true});
     }
     assert.equal(args.workerId,developer.id);
+    if(args.prompt.includes('验证记事本授权')) {
+      const target={app:'notepad.exe',name:'记事本'};
+      desktopDecisions.push(await args.approveComputerUse(target));
+      desktopDecisions.push(await args.approveComputerUse(target));
+      return {text:'同轮两次电脑操作已核对。'};
+    }
     codeSignal=args.signal;
     await code.promise;
     args.onTiming({warm:true,readyMs:7,firstTokenMs:820,firstTextMs:1500,toolCount:1,toolMs:240,turnMs:2400});
@@ -47,7 +54,7 @@ try {
   const nav=tab=>page.locator(`#nav [data-id="${tab}"]`).click();
   const name=field('name'), engine=field('engine'), profile=field('toolProfile');
   const commands=field('allowedCommands'), budget=field('timeBudget'), mode=field('executionMode');
-  const sandbox=field('terminalSandbox');
+  const sandbox=field('terminalSandbox'),computerUse=field('computerUseAutoApprove');
   const steps=page.locator('.room-step');
   async function save(action) {
     const [res]=await Promise.all([
@@ -74,6 +81,7 @@ try {
   await field('pmName').fill('主持人');
   await field('provider').selectOption('google');
   await engine.selectOption('gemini');
+  assert.equal(await computerUse.count(),0);
   assert.ok(await dialog.getByRole('switch',{name:'终端沙箱',exact:true}).isChecked());
   await sandbox.press('Space');
   assert.equal(await sandbox.isChecked(),false);
@@ -191,6 +199,9 @@ try {
   await field('provider').selectOption('openai');
   await engine.selectOption('codex');
   assert.ok(await sandbox.isChecked());
+  assert.equal(await computerUse.isChecked(),false);
+  assert.match(await dialog.locator('#computer-use-hint').textContent(),/首次.*键鼠.*截图/);
+  await computerUse.check();
   await sandbox.uncheck();
   assert.match(await dialog.locator('#sandbox-hint').textContent(),/项目外.*网络.*无需审批/);
   assert.match(await dialog.locator('#sandbox-scope').textContent(),/会议协调.*只读沙箱/);
@@ -199,6 +210,8 @@ try {
   await widths();
   assert.ok(await field('unlimitedTime').isChecked());
   const created=await save('worker.create');
+  assert.equal(created.computerUseAutoApprove,true);
+  await page.locator('.worker-profile').getByText('自动批准',{exact:true}).waitFor();
   assert.equal(created.terminalSandbox,false);
   assert.ok(!('executionMode' in created));
   assert.ok(!('allowedCommands' in created));
@@ -207,12 +220,32 @@ try {
   assert.equal(await page.locator('.worker-profile .sandbox-off').textContent(),'关闭');
   await click('worker-configure');
   assert.equal(await sandbox.isChecked(),false);
+  assert.equal(await computerUse.isChecked(),true);
+  await computerUse.uncheck();
   await sandbox.press('Space');
   const codexOn=await save('worker.configure');
+  assert.equal(codexOn.computerUseAutoApprove,false);
+  await page.locator('.worker-profile').getByText('按任务申请',{exact:true}).waitFor();
   assert.equal(codexOn.terminalSandbox,true);
   assert.equal(app.store.get('workers',developer.id).terminalSandbox,true);
   assert.equal(await page.locator('.worker-profile .sandbox-off').count(),0);
   await nav('meetings');
+  await click('member-picker');
+  await dialog.locator('.member-choices label').filter({hasText:'开发员'}).click();
+  await submit.click();
+  await page.fill('#room-text','验证记事本授权');
+  await page.locator('.room-composer [type=submit]').click();
+  const card=steps.locator('.approval').filter({hasText:'电脑操作授权'});
+  await card.getByRole('button',{name:'拒绝',exact:true}).waitFor();
+  assert.match(await card.textContent(),/开发员.*记事本.*notepad\.exe/);
+  assert.deepEqual(desktopDecisions,[]);
+  await widths();
+  await card.getByRole('button',{name:'允许本任务操作电脑',exact:true}).click();
+  await steps.getByText('已完成',{exact:true}).waitFor();
+  assert.deepEqual(desktopDecisions,[true,true]);
+  assert.equal(await card.count(),0);
+  assert.deepEqual(app.store.rows('approvals').filter(a=>a.kind==='computer-use').map(a=>a.status),['approved']);
+  await click('meeting-new');
   await click('member-picker');
   for(const worker of ['验证员','开发员']) await dialog.locator('.member-choices label').filter({hasText:worker}).click();
   await submit.click();
@@ -259,6 +292,7 @@ try {
     const state=await response.json();
     delete state.capabilities.geminiTerminalSandbox;
     delete state.capabilities.codexTerminalSandbox;
+    delete state.capabilities.codexComputerUse;
     if(!executionModes) delete state.capabilities.geminiExecutionModes;
     if(!runtimePolicy) delete state.capabilities.runtimePolicy;
     await route.fulfill({response,json:state});
@@ -269,7 +303,10 @@ try {
   await click('worker-configure');
   assert.equal(await sandbox.count(),0);
   assert.doesNotMatch(await page.locator('.worker-profile').textContent(),/终端沙箱/);
-  assert.ok(!('terminalSandbox' in await save('worker.configure')));
+  assert.equal(await computerUse.count(),0);
+  const legacyCodex=await save('worker.configure');
+  assert.ok(!('terminalSandbox' in legacyCodex));
+  assert.ok(!('computerUseAutoApprove' in legacyCodex));
   await page.locator('.worker').filter({hasText:'验证员'}).click();
   await click('worker-configure');
   assert.equal(await sandbox.count(),0);

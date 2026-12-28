@@ -14,10 +14,10 @@ Windows 双击 `start.cmd`，或在项目目录运行 `node server.mjs`。需要
 
 ## 工作站版本与更新
 
-当前版本为 **[Alaya 0.3.0](https://github.com/Karashiki/alaya-workstation/releases/tag/v0.3.0)**。官方程序仓库已公开，查询版本和下载更新无需登录 GitHub。
+当前版本为 **[Alaya 0.4.2](https://github.com/Karashiki/alaya-workstation/releases/tag/v0.4.2)**。官方程序仓库已公开，查询版本和下载更新无需登录 GitHub。
 
-- 新电脑请下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Windows-0.3.0.zip)，解压后双击 `Alaya/start.cmd`。
-- **旧版及 Alaya 0.2.0 安装版需手动更新一次。** 0.2.0 只能读取私有仓库。请下载[原址更新包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Update-Windows-0.3.0.zip)，解压到原工作站之外。等任务和交接结束，停服并备份后运行 `update.cmd`，选择原安装目录。
+- 新电脑请下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Windows-0.4.2.zip)，解压后双击 `Alaya/start.cmd`。
+- **旧版及 Alaya 0.2.0 安装版需手动更新一次。** 0.2.0 只能读取私有仓库。请下载[原址更新包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Update-Windows-0.4.2.zip)，解压到原工作站之外。等任务和交接结束，停服并备份后运行 `update.cmd`，选择原安装目录。
 - 从 0.2.1 起，Windows 安装版可在「工作站设置 → 检查更新」查看本机版本、最新 Git 标签和最新发行版。只有已发布且提供更新 ZIP 和对应签名的更高版本才可安装。
 - **Git 开发版**在同一入口检查当前分支的上游。确认「拉取更新」后，工作站只快进到指定提交并在原端口重启。版本号相同也能更新。有未提交修改或分支分叉时请先用 Git 处理。[旧源码首次启用方法](docs/workstation-updates.md#git-开发版更新)。
 
@@ -329,6 +329,7 @@ Codex 普通工作和绘图按图片内容去重。同一员工在同一项目�
 - Codex 通过本机 `codex app-server` 的标准输入输出执行任务，按工位话题保存线程 ID。默认至多四个任务同时运行。空闲连接不占执行名额。
 - 在「员工工位 → 设置模型 → 执行设置」单独选择 Codex 员工的「终端沙箱」。默认开启，只对新派单生效。关闭会放宽文件和网络权限，命令可能无需审批即可执行，工作区外的操作无法通过快照回滚。会议协调、变更判断和消息分流始终使用只读沙箱。详见[员工工具权限配置](docs/employee-runtime.md)。
 - 执行结束后可在会议的「执行进度」或工位的「执行记录」展开「分段耗时」。排队和执行分开统计。Codex 每轮记录 CLI 就绪、初始化、自检、配置与会话、首次响应、工具累计耗时。首个 Token 使用 CLI 报告的数据，缺失时省略。首段文字、首次工具调用从提交时起算，模型回合包含工具等待，不能直接把各项相加。
+- 配有 Computer Use 的 Codex 员工默认在每个任务首次操作电脑时申请一次授权。可在「员工工位 → 设置模型 → 执行设置」为可信员工开启「自动批准电脑操作」。授权范围覆盖该任务后续访问的应用，详情见[电脑操作与审批](docs/employee-runtime.md#codex-电脑操作)。
 - 在 Windows 上，工作站启动独立的 Codex 进程时会清除父客户端的桌面注册和会话标记，保留原有沙箱与权限设置。每次新建连接时，工作站先在本轮目录和沙箱内启动一个立即退出的进程。自检不读写工程文件，也不调用模型。复用已检查的连接时无需重复自检。旧版 CLI 若没有自检接口，执行记录会注明已跳过。
 - 若自检失败，工作站会在提交任务给模型前停止本轮。执行过程中未恢复的沙箱启动故障也会标为「Codex 运行环境不可用」，不会自动重试。请检查 Codex 安装和 Windows 沙箱后手动重试。普通命令失败会在执行记录中显示，员工可在同一轮继续修正。
 - API 员工可参与拆单、讨论和文本交付。文本附件每份最大 64 KB。需要出图时，在任务中加入 Codex 员工并说明绘图要求。

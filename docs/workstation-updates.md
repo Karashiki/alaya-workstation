@@ -6,13 +6,13 @@
 
 | 场景 | 使用位置 | 操作 |
 | --- | --- | --- |
-| 首次安装 Alaya | [Alaya-Windows-0.3.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Windows-0.3.0.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
-| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.3.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.3.0/Alaya-Update-Windows-0.3.0.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
+| 首次安装 Alaya | [Alaya-Windows-0.4.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Windows-0.4.2.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
+| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.4.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Update-Windows-0.4.2.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
 | 将 Alaya 0.2.1 及以后的安装版升级到更高版本 | 工作站设置 | 检查发行记录、确认下载并安装，重启后核对版本 |
 | 更新带 `.git` 的开发目录 | 工作站设置 | 检查当前分支的上游，核对提交，确认「拉取更新」后自动快进并重启 |
 | 交接某个项目 | 顶部「项目同步」 | 用独立的项目仓库和配对密钥，详情见 [README](../README.md#两台工作站交接同一项目) |
 
-**0.2.0 只能读取私有程序仓库，无法从已公开的官方源发现 0.3.0。** 请在每台旧设备手动原址更新一次。使用原 Windows 账号、安装目录和数据目录，保留 `.env`、项目文件、配对密钥及模型登录。更新后在原目录启动，按 Ctrl+F5 刷新，核对页面显示 Alaya 0.3.0 和原有项目。
+**0.2.0 只能读取私有程序仓库，无法从已公开的官方源发现新版。** 请在每台旧设备手动原址更新一次。使用原 Windows 账号、安装目录和数据目录，保留 `.env`、项目文件、配对密钥及模型登录。更新后在原目录启动，按 Ctrl+F5 刷新，核对页面显示的版本与更新包一致，并确认原有项目仍在。
 
 ## Git 开发版更新
 

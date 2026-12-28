@@ -16,7 +16,7 @@ function fixture(t) {
   const project=a.createProject('绘本',join(root,'自定义'));
   const id=project.id, game=a.sharedWorkspace(id);
   const worker=a.createWorkspace(a.add('workers',{projectId:id,name:'作者',engine:'codex',
-    employeeNo:a.nextEmployeeNo(),threadId:'local-thread-private',terminalSandbox:false}));
+    employeeNo:a.nextEmployeeNo(),threadId:'local-thread-private',terminalSandbox:false,computerUseAutoApprove:true}));
   a.patch('projects',id,{pmId:worker.id});
   const run=(status='completed')=>a.add('runs',{kind:'work',projectId:id,workerId:worker.id,shared:true,status,engine:'codex'});
   return {root,a,b,id,game,worker,run,dir:join(root,'package')};
@@ -106,7 +106,7 @@ test('迁移项目记录、历史预览、员工文件及排队任务，排除�
   assert.ok(!existsSync(join(dir,'game','.env.local')));
   assert.ok(!existsSync(join(dir,'state','blobs',env.hash)));
   const index=text(join(dir,'state','snapshot.json'));
-  assert.doesNotMatch(index,/local-thread-private|cli-.*-thread|not-shared|local-secret|自定义|\.env\.local/);
+  assert.doesNotMatch(index,/local-thread-private|cli-.*-thread|not-shared|local-secret|自定义|\.env\.local|computerUseAutoApprove/);
   assert.deepEqual(await importProject(b,id,dir,digest),{digest,backupDir:null});
   assert.equal(await localFingerprint(b,id),digest);
   assert.equal(b.rows('projects').length,1);
@@ -115,6 +115,7 @@ test('迁移项目记录、历史预览、员工文件及排队任务，排除�
   assert.match(b.get('approvals',decision.id).description,/发起设备/);
   assert.deepEqual(b.rows('meetings')[0].threads,{});
   assert.equal(b.get('workers',worker.id).terminalSandbox,true);
+  assert.equal(b.get('workers',worker.id).computerUseAutoApprove,false);
   assert.equal(b.get('workers',worker.id).threadId,null);
   assert.equal(b.queuedRuns()[0].id,q.id);
   assert.equal(b.rows('messages')[0].artifactIds.length,2);
@@ -141,7 +142,7 @@ test('重接管保留本机策略与凭据，备份原文件，刷新内存视�
   const other=b.createProject('别的项目');
   const borrowed=b.add('tasks',{projectId:other.id,title:'不变'});
   b.add('deepseek',{id:worker.id,secret:'this-machine'});
-  b.patch('workers',worker.id,{terminalSandbox:false});
+  b.patch('workers',worker.id,{terminalSandbox:false,computerUseAutoApprove:true});
   const local=b.sharedWorkspace(id);
   writeFileSync(join(local,'.env'),'here');
   mkdirSync(join(local,'.git'));
@@ -157,6 +158,7 @@ test('重接管保留本机策略与凭据，备份原文件，刷新内存视�
   assert.equal(text(join(local,'.env')),'here');
   assert.equal(text(join(local,'.git','config')),'local-repo');
   assert.equal(b.get('workers',worker.id).terminalSandbox,false);
+  assert.equal(b.get('workers',worker.id).computerUseAutoApprove,true);
   assert.equal(b.get('deepseek',worker.id).secret,'this-machine');
   assert.equal(b.desktopRuns()[0].status,'completed');
   assert.deepEqual(b.get('tasks',borrowed.id),borrowed);

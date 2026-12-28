@@ -405,7 +405,14 @@ function liveBubble(r) {
   return r?.partialText && ['running','waiting'].includes(r.status) ? `<article class="message"><div class="message-head"><strong>${e(workerName(r.workerId))}</strong>${badge(runStatus(r))}</div><p class="copy">${e(r.partialText)}</p></article>` : '';
 }
 function approvalCard(a) {
-  return `<div class="approval"><div class="line"><strong>${a.kind==='support'?'协作申请':a.kind==='art'?'美术申请':'操作审批'}</strong>${badge(a.status)}</div><p class="copy">${e(a.description)}</p>${a.status==='pending'?`<div class="actions">${button('approve',a.kind==='support'?'同意协作':a.kind==='art'?'批准并发往美术工坊':'批准本次操作',a.id,'small primary')}${button('reject','拒绝',a.id)}</div>`:''}</div>`;
+  let title='操作审批',accept='批准本次操作';
+  if(a.kind==='support') { title='协作申请'; accept='同意协作'; }
+  if(a.kind==='art') { title='美术申请'; accept='批准并发往美术工坊'; }
+  if(a.kind==='computer-use') {
+    title='电脑操作授权';
+    accept=byId('runs',a.runId)?.taskId?'允许本任务操作电脑':'允许本轮操作电脑';
+  }
+  return `<div class="approval"><div class="line"><strong>${title}</strong>${badge(a.status)}</div><p class="copy">${e(a.description)}</p>${a.status==='pending'?`<div class="actions">${button('approve',accept,a.id,'small primary')}${button('reject','拒绝',a.id)}</div>`:''}</div>`;
 }
 function modelChoices(engine) {
   return data.modelCatalog?.[engine] || [];
@@ -485,6 +492,9 @@ function supportsTerminalSandbox(engine) {
   if(engine==='codex') return data.capabilities?.codexTerminalSandbox===true;
   return engine==='gemini' && data.capabilities?.geminiTerminalSandbox===true;
 }
+function supportsComputerUse(engine) {
+  return engine==='codex' && data.capabilities?.codexComputerUse===true;
+}
 function sandboxHint(engine,enabled) {
   if(engine==='codex') return enabled?'在沙箱中执行，限制工作区外的写入和网络访问。':'关闭后，Codex 可读写项目外的文件并访问网络，命令可能无需审批即可执行。请仅用于可信任务。';
   return enabled?'在沙箱中运行终端命令，限制文件和网络访问。':'已关闭终端隔离，命令可能读写项目外的文件。请仅运行可信脚本。';
@@ -518,6 +528,10 @@ function runtimeFields(engine,settings={}) {
     ${mode?field('执行策略',`<select name="executionMode" aria-describedby="execution-hint">${choiceOptions(executionModes(),mode.id)}</select>`)+
       `<small id="execution-hint" aria-live="polite">${e(mode.hint)}</small>`:''}
     ${supportsTerminalSandbox(engine)?sandboxField(engine,settings.terminalSandbox!==false):''}
+    ${supportsComputerUse(engine)?`<div>
+      <label class="choice"><input type="checkbox" name="computerUseAutoApprove" aria-describedby="computer-use-hint"${settings.computerUseAutoApprove===true?' checked':''}>自动批准电脑操作</label>
+      <small id="computer-use-hint">默认由该员工在每项任务中首次操作前申请授权。勾选后，该员工可在本机直接查看应用窗口、操作键鼠，截图可能发送给模型。终端沙箱无法限制桌面操作。</small>
+    </div>`:''}
     ${gemini?`<div class="runtime-commands" ${commands?'':'hidden'}>
       <label class="field">允许的命令（选填）
         <textarea name="allowedCommands" aria-describedby="command-hints" rows="3" spellcheck="false" placeholder="每行一条完整命令，最多 12 条" ${commands?'':'disabled'}>${e((settings.allowedCommands || []).join('\n'))}</textarea>
@@ -537,7 +551,8 @@ function runtimeFacts(w) {
   return `<dt>执行监控</dt><dd>${e(budget.label+limit)}</dd>${w.engine==='gemini'?
     `<dt>工具权限</dt><dd>${e(profile.label)}${count?' · 已指定 '+e(count)+' 条命令':''}</dd>`:''}
     ${mode?`<dt>执行策略</dt><dd>${e(mode.label)}${mode.id==='files'?' · 终端已禁用':''}</dd>`:''}
-    ${supportsTerminalSandbox(w.engine)?`<dt>终端沙箱</dt><dd>${w.terminalSandbox===false?'<strong class="sandbox-off">关闭</strong>':'开启'}</dd>`:''}`;
+    ${supportsTerminalSandbox(w.engine)?`<dt>终端沙箱</dt><dd>${w.terminalSandbox===false?'<strong class="sandbox-off">关闭</strong>':'开启'}</dd>`:''}
+    ${supportsComputerUse(w.engine)?`<dt>电脑操作</dt><dd>${w.computerUseAutoApprove===true?'自动批准':'按任务申请'}</dd>`:''}`;
 }
 function cliFields(engine,worker) {
   const ready=data.availability[engine];
@@ -602,6 +617,7 @@ function workerSettings(form,{discover=false}={}) {
   if(/claude|anthropic/i.test(model)) throw new Error('此模型不在工作站支持范围内，请更换模型。');
   const options={engine:fields.engine.value,model,reasoningEffort:fields.reasoningEffort?.value || ''};
   if(fields.cliWorkspace) options.cliWorkspace=fields.cliWorkspace.checked;
+  if(supportsComputerUse(options.engine) && fields.computerUseAutoApprove) options.computerUseAutoApprove=fields.computerUseAutoApprove.checked;
   if(data.capabilities?.runtimePolicy && fields.timeBudget) {
     options.timeBudget=fields.timeBudget.value;
     if(options.timeBudget==='auto' && !fields.unlimitedTime.checked) options.timeBudget='smart-limit';

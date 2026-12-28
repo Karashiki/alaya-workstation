@@ -38,7 +38,12 @@ export function workerPolicy(engine,data,current={}) {
   // Only an explicit per-employee opt-out disables the terminal sandbox.
   const terminalSandbox=data.terminalSandbox===undefined ? current.terminalSandbox!==false : data.terminalSandbox;
   if(typeof terminalSandbox!=='boolean') throw new Error('终端沙箱设置必须为开启或关闭');
-  if(engine==='codex') return {...timer,terminalSandbox};
+  if(engine==='codex') {
+    const computerUseAutoApprove=data.computerUseAutoApprove===undefined
+      ? current.computerUseAutoApprove===true : data.computerUseAutoApprove;
+    if(typeof computerUseAutoApprove!=='boolean') throw new Error('自动批准电脑操作必须为开启或关闭');
+    return {...timer,terminalSandbox,computerUseAutoApprove};
+  }
   const executionMode=data.executionMode===undefined ? current.executionMode ?? 'auto' : data.executionMode;
   if(!modes.has(executionMode)) throw new Error('请选择有效的 Gemini 执行策略');
   const toolProfile=data.toolProfile===undefined ? current.toolProfile ?? 'standard' : data.toolProfile;

@@ -925,3 +925,115 @@ test('DeepSeek streams a single usage total including a choice-less trailer with
   assert.equal(calls[1].stream, true)
   assert.deepEqual(chunks, ['完成', '完成'])
 })
+
+async function simulateComputerUse(scenario) {
+  const {appendFileSync}=await import('node:fs')
+  const {createInterface}=await import('node:readline')
+  const send=message=>console.log(JSON.stringify(message))
+  const threadId='desktop-thread'
+  const pending=new Set()
+  let turnId,n=0
+  const notify=(method,fields)=>send({method,params:{threadId,turnId,...fields}})
+  const complete=()=>{
+    notify('item/completed',{item:{id:'answer',type:'agentMessage',text:turnId}})
+    notify('turn/completed',{turn:{id:turnId,status:'completed'}})
+  }
+  for await (const line of createInterface({input:process.stdin})) {
+    const {id,method,params,result}=JSON.parse(line)
+    appendFileSync('requests.jsonl',JSON.stringify({pid:process.pid,turnId,id,method,params,result})+'\n')
+    const reply=result=>send({id,result})
+    if (method==='initialize' || method==='thread/unsubscribe') reply({})
+    if (method==='command/exec') reply({exitCode:0,stdout:'',stderr:''})
+    if (method==='thread/start' || method==='thread/resume') reply({thread:{id:threadId}})
+    if (method==='thread/loaded/list') reply({data:[threadId]})
+    if (method==='turn/start') {
+      turnId='turn-'+(++n)
+      const meta={codex_approval_kind:'mcp_tool_call',connector_id:'computer-use',connector_name:'Computer Use',
+        tool_params:{app:'notepad.exe'},tool_params_display:[{name:'app',value:'notepad',display_name:'App'}],riskLevel:'low'}
+      const ask=(id,overrides={})=>{
+        pending.add(id)
+        send({id,method:'mcpServer/elicitation/request',params:{threadId,turnId,serverName:n===1?'node_repl':'cua_repl',
+          mode:'form',message:'Allow Codex to use notepad?',requestedSchema:{type:'object',properties:{}},_meta:meta,...overrides}})
+      }
+      if (n===2) {
+        ask('stale',{turnId:'turn-1'})
+        ask('other-thread',{threadId:'other'})
+        ask('no-turn',{turnId:null})
+        ask('other-connector',{_meta:{...meta,connector_id:'other'}})
+        ask('input',{requestedSchema:{type:'object',properties:{reason:{type:'string'}},required:['reason']}})
+        ask('url',{mode:'url',url:'https://example.invalid/',elicitationId:'example'})
+        pending.add('command')
+        send({id:'command',method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'sample command'}})
+      }
+      // The server can send request 0 before returning the turn ID.
+      ask(0)
+      reply({turn:{id:turnId}})
+    }
+    if (scenario==='withdraw' && method==='turn/steer') {
+      send({method:'serverRequest/resolved',params:{threadId,requestId:0}})
+      reply({turnId})
+      complete()
+    }
+    if (!method && pending.delete(id) && !pending.size) complete()
+  }
+}
+
+test('Codex Computer Use 仅审批当前轮的应用访问，复用连接时仍隔离旧申请和普通命令',async t=>{
+  const {run,pool,log}=await meetingCli(t,'meeting',simulateComputerUse)
+  const calls=[],other=[]
+  const options=tag=>({
+    approveComputerUse:async (app,signal)=>{calls.push({tag,app,active:signal.aborted===false});return true},
+    approve:async question=>{other.push(question);return true}
+  })
+  assert.equal(await run('首次',options(1)),'turn-1')
+  assert.equal(await run('复用',options(2)),'turn-2')
+  pool.shutdown()
+  const events=await log()
+  const threads=events.filter(e=>['thread/start','thread/resume'].includes(e.method))
+  assert.equal(threads.length,1)
+  assert.deepEqual(threads[0].params.approvalPolicy,{granular:{
+    sandbox_approval:false,rules:false,skill_approval:false,request_permissions:false,mcp_elicitations:true
+  }})
+  assert.deepEqual(calls,[1,2].map(tag=>({tag,app:{app:'notepad.exe',name:'notepad'},active:true})))
+  assert.deepEqual(other,[])
+  const replies=events.filter(e=>!e.method)
+  assert.deepEqual(replies.filter(e=>e.id===0).map(e=>[e.turnId,e.result.action,e.result.content]),
+    [['turn-1','accept',{}],['turn-2','accept',{}]])
+  for (const id of ['stale','other-thread','no-turn','other-connector','input','url']) {
+    const result=replies.find(e=>e.id===id).result
+    assert.equal(result.action,'decline',id)
+    assert.equal(result.content,null,id)
+  }
+  assert.deepEqual(replies.find(e=>e.id==='command').result,{decision:'decline'})
+})
+
+test('Codex Computer Use 保留工位按需审批和明确拒绝，移除回调后恢复无人值守策略',async t=>{
+  const {run,pool,log}=await meetingCli(t,'policy',simulateComputerUse)
+  const calls=[]
+  await run('工位',{unattended:false,approve:async()=>true,approveComputerUse:async app=>{calls.push(app);return false}})
+  await run('会议',{approveComputerUse:async()=>true})
+  await run('不提供桌面审批')
+  pool.shutdown()
+  const events=await log()
+  const granular=events.find(e=>e.params?.approvalPolicy?.granular)
+  assert.equal(events.find(e=>e.pid===granular.pid && e.method==='initialize').params.capabilities.experimentalApi,true)
+  assert.deepEqual(calls,[{app:'notepad.exe',name:'notepad'}])
+  const policies=events.filter(e=>['thread/start','thread/resume'].includes(e.method)).map(e=>e.params.approvalPolicy)
+  assert.equal(policies[0],'on-request')
+  assert.equal(policies.at(-1),'never')
+  assert.deepEqual(events.filter(e=>e.id===0 && !e.method).map(e=>e.result.action),['decline','accept','decline'])
+})
+
+test('Codex Computer Use 收到 serverRequest/resolved 时撤销待审批请求，不回填迟到同意',async t=>{
+  const {run,pool,log}=await meetingCli(t,'withdraw',simulateComputerUse)
+  let steer,aborted
+  await run('撤销',{onSteer:fn=>{steer=fn},approveComputerUse:async (app,signal)=>{
+    await steer('模拟服务器撤销请求')
+    aborted=signal.aborted
+    return true
+  }})
+  pool.shutdown()
+  const events=await log()
+  assert.equal(aborted,true)
+  assert.ok(!events.some(e=>!e.method && e.id===0 && e.result?.action==='accept'))
+})

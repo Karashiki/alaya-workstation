@@ -22,7 +22,7 @@ const ignored = new Set([
   '.qwen', '.kimi', '.zcode', '.dsh', '.minimax', '.grok', '.codebuddy', '.opencode', '.ollama', '.lmstudio'
 ]);
 const unityLocal = new Set(['library','temp','logs','obj','usersettings']);
-const localPolicy = ['terminalSandbox','allowedCommands','executionMode','toolProfile','cliWorkspace'];
+const localPolicy = ['terminalSandbox','computerUseAutoApprove','allowedCommands','executionMode','toolProfile','cliWorkspace'];
 const localFields = new Set([
   'workspace','baseDir','pmError','cwd','rollout','forkFrom','threadId','geminiThreadId','codexThreadId','sentImageHashes',
   'artistThreadId','plannerThreadId','assessmentThread','hostPromptChars','sessionId',
@@ -435,6 +435,7 @@ function localize(data,prior,target) {
       for (const key of localPolicy) if (Object.hasOwn(previous,key)) worker[key]=previous[key];
     }
     if (['codex','gemini'].includes(worker.engine)) worker.terminalSandbox ??= true;
+    if (worker.engine==='codex') worker.computerUseAutoApprove ??= false;
     workers.set(worker.id,worker);
   }
   for (const run of records.runs) {
