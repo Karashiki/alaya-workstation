@@ -3,6 +3,8 @@
 const peopleUI = (() => {
   const project=()=>byId('projects',projectId);
   const pending=()=>projectRows('policies').filter(p=>p.status==='pending').length;
+  const memoryRows=workerId=>projectRows('memories').filter(m=>!m.deleted && (!workerId || m.workerId===workerId));
+  const pendingMemories=workerId=>memoryRows(workerId).filter(m=>m.status==='pending').length;
   const profileFields={role:'岗位职责',skills:'专业能力',boundaries:'职责边界与禁止操作',assistance:'协作规则',standards:'交付标准',rules:'工作规范'};
   const settings={autoRoute:'自动识别用户意图',autoLink:'自动关联历史任务',autoSummary:'自动整理任务摘要',autoArchive:'自动归档已完成任务'};
   const kinds={experience:'工作经验',lesson:'错误教训',preference:'个人偏好'};
@@ -85,7 +87,7 @@ const peopleUI = (() => {
       experienceIds:new FormData(f).getAll('experienceIds')};
   }
   function workerFields(pm) {
-    const engine=pm?'deepseek':'codex';
+    const engine=pm&&!data.availability?.codex?(data.availability?.gemini?'gemini':'deepseek'):'codex';
     const t=pm?list('templates')[0]:list('templates').find(t=>t.builtin && /游戏程序/.test(t.name));
     return `<div class="people-stack worker-details">
         ${field(pm?'项目经理姓名':'员工姓名',`<input name="${pm?'pmName':'name'}" required maxlength="60" placeholder="输入姓名">`)}
@@ -184,7 +186,7 @@ const peopleUI = (() => {
   }
   function createProject() {
     edit('新建本地项目','project',`<ol class="people-steps">
-        <li aria-current="step">项目资料</li><li>创建项目经理</li>
+        <li aria-current="step">项目资料</li><li>设置主 AI</li>
       </ol>
       <fieldset class="people-step">${projectFields()}
         <div class="field"><label for="base-dir">项目存放位置</label>
@@ -197,7 +199,7 @@ const peopleUI = (() => {
         ${workspaceChoice()}${waveControls()}
       </fieldset>
       <fieldset class="people-step" disabled hidden>
-        <p class="people-note">请为「<strong data-project-name></strong>」创建首任 PM。岗位模板只决定工作职责。</p>
+        <p class="people-note">为「<strong data-project-name></strong>」设置主 AI，直接与你对话。它也兼任首任项目经理，只有发起多人自动协作时才负责调度。</p>
         ${workerFields(true)}
       </fieldset>`,'下一步');
   }
@@ -232,7 +234,8 @@ const peopleUI = (() => {
     const p=unsavedSettings?.projectId===projectId?{...project(),...unsavedSettings}:project();
     const log=sortRecent(projectRows('handovers'));
     edit('项目设置','project-settings',`<div class="line">
-      <div class="actions">${button('project-rules','项目规范'+(pending()?` · ${pending()} 待审批`:''))}${button('role-templates','岗位模板')}</div>
+      <div class="actions">${button('project-rules','项目规范'+(pending()?` · ${pending()} 待审批`:''))}
+        ${button('project-memories','员工记忆'+(pendingMemories()?` · ${pendingMemories()} 待确认`:''))}${button('role-templates','岗位模板')}</div>
       ${button('project-folder','打开项目文件夹','','small quiet')}</div>
       ${projectFields(p)}
       ${workspaceChoice(p)}${waveControls(p)}
@@ -286,19 +289,75 @@ const peopleUI = (() => {
       row.hidden=(!!filter && row.dataset.type!==filter) || !row.textContent.toLowerCase().includes(query);
       if(!row.hidden) count++;
     }
+    for(const group of box.querySelectorAll('.memory-group')) {
+      const visible=group.querySelectorAll('article:not([hidden])').length;
+      group.hidden=!visible;
+      group.querySelector('[data-count]').textContent=String(visible);
+    }
     box.querySelector('.people-empty').hidden=count>0;
   }
+  function memorySource(m) {
+    if(m.source!=='auto') return '';
+    const run=byId('runs',m.runId);
+    const origin=selected('tasks',m.taskId)?.title || selected('meetings',m.roomId)?.title ||
+      (run?.projectId===projectId && run.workerId===m.workerId && run.displayPrompt);
+    const original=m.original;
+    return `<details class="memory-source"><summary>查看来源</summary>
+      <p class="copy">${e(origin || '员工执行记录')} · ${e(timeOf(m.createdAt))}</p>
+      ${m.runId?`<small>运行编号 ${e(m.runId)}</small>`:''}
+      ${m.reviewedBy==='split'?'<p>原消息已转为探索，这条建议已自动撤回。</p>':
+        m.reviewedAt?`<p>你于 ${e(timeOf(m.reviewedAt))} ${m.status==='rejected'?'拒绝':'采纳'}了建议</p>`:''}
+      ${original && (original.kind!==m.kind || original.title!==m.title || original.content!==m.content)?
+        `<div class="people-lesson">原建议 · ${e(kinds[original.kind])}${viewRecord(original)}</div>`:''}
+    </details>`;
+  }
+  function memoryCard(m,projectView) {
+    const w=byId('workers',m.workerId), available=w?.projectId===projectId;
+    const from={manual:'手动添加',auto:m.status?'员工提议':'原有经验',inherited:'模板交接'};
+    const meta=[available?employeeLabel(w):'原员工已移除',kinds[m.kind],from[m.source],timeOf(m.updatedAt||m.createdAt)];
+    let actions='';
+    if(m.status==='pending') {
+      const scope=projectView?'data-scope="project"':'';
+      if(available && !w.dismissedAt) actions=button('memory-review','审阅并采纳',m.id,'small primary',scope);
+      else actions='<small>员工已离职或已移除，无法采纳</small>';
+      actions+=button('memory-reject','拒绝',m.id,'small',scope);
+    } else if(available && projectView) {
+      actions=button('worker-memory','查看员工记忆',m.workerId);
+    } else if(available) {
+      if(m.status!=='rejected') {
+        if(!w.dismissedAt) actions=button('memory-edit','编辑',m.id)+button('policy-from-memory','申请为项目规范',m.id);
+        actions+=button('memory-share','交接到模板',m.id);
+      }
+      actions+=button('memory-delete','删除',m.id,'small quiet destructive');
+    }
+    return article(m.kind,e(meta.filter(Boolean).join(' · ')),viewRecord(m)+memorySource(m),actions);
+  }
   function memories(id) {
-    const w=person(id);
-    const source={manual:'手动添加',auto:'员工总结',inherited:'模板交接'};
-    const rows=sortRecent(projectRows('memories').filter(m=>m.workerId===id && !m.deleted)).map(m=>{
-      const from=byId('tasks',m.taskId)?.title || runFor(m.runId)?.displayPrompt;
-      const meta=[kinds[m.kind],source[m.source],timeOf(m.updatedAt||m.createdAt),from?.slice(0,80)].filter(Boolean);
-      const editing=w.dismissedAt?'':button('memory-edit','编辑',m.id)+button('policy-from-memory','申请为项目规范',m.id);
-      return article(m.kind,e(meta.join(' · ')),viewRecord(m),editing+button('memory-share','交接到模板',m.id)+button('memory-delete','删除',m.id,'small quiet destructive'));
-    });
-    library('工作记忆',`<div class="line"><strong>${e(employeeLabel(w))}</strong>${w.dismissedAt?'':button('memory-new','＋ 添加记忆',id,'small primary')}</div>`,
-      '个人经验由员工自动记录，仅供本人参考。项目规范需要你审批，跨项目交接需手动选择。',kinds,rows);
+    const w=id?person(id):null;
+    const all=sortRecent(memoryRows(id));
+    const groups=[];
+    for(const [state,label] of [['pending','待确认'],['approved','已生效'],['rejected','已拒绝']]) {
+      const rows=all.filter(m=>(m.status??'approved')===state);
+      if(!rows.length) continue;
+      groups.push(`<section class="memory-group" data-status="${state}">
+        <h3>${label} <span class="badge ${state==='pending'?'attention':''}" data-count>${rows.length}</span></h3>
+        ${rows.map(m=>memoryCard(m,!w)).join('')}</section>`);
+    }
+    const controls=w?`<strong>${e(employeeLabel(w))}</strong>${w.dismissedAt?'':button('memory-new','＋ 添加记忆',id,'small primary')}`:
+      back('project-settings','项目设置')+button('project-rules','项目规范');
+    library(w?'工作记忆':'员工记忆',`<div class="line">${controls}</div>`,
+      '员工提议的记忆由你确认后才生效，仅供该员工参考。待确认和已拒绝的建议只保留在本机。手动添加的记忆立即生效。',kinds,groups);
+  }
+  function reviewMemory(m,approve,projectView) {
+    const goBack=projectView?back('project-memories','员工记忆'):back('worker-memory','工作记忆',m.workerId);
+    const w=byId('workers',m.workerId);
+    const actor=w?.projectId===projectId?employeeLabel(w):'已移除的员工';
+    const body=approve?note(`确认后，${actor} 可在后续工作中参考以下内容。你可以先修订再采纳。`)+
+      field('分类',`<select name="kind">${options(kinds,m.kind)}</select>`)+titleField(m)+contentField(m):
+      note(`拒绝后，${actor} 不会使用这条建议。你仍可在本机查看记录。`)+viewRecord(m);
+    edit(approve?'审阅个人记忆':'拒绝记忆建议',approve?'memory-review':'memory-reject',
+      `<div>${goBack}</div>`+body+memorySource(m),approve?'采纳并生效':'确认拒绝',m.id,
+      `data-worker="${e(m.workerId)}" data-scope="${projectView?'project':'worker'}"`);
   }
   function editMemory(w,m) {
     edit(m?'编辑工作记忆':'添加工作记忆','memory-edit',
@@ -337,7 +396,8 @@ const peopleUI = (() => {
       const previous=byId('policies',r.previousId);
       let body=viewRecord(r);
       if(previous && r.operation!=='retire') body+=`<details><summary>查看上一版</summary>${viewRecord(previous)}</details>`;
-      if(r.reviewedAt) body+=`<small>你于 ${e(timeOf(r.reviewedAt))} ${state==='rejected'?'拒绝':'批准'}了申请</small>`;
+      if(r.reviewedBy==='split') body+='<small>原消息已转为探索，这条申请已自动撤回。</small>';
+      else if(r.reviewedAt) body+=`<small>你于 ${e(timeOf(r.reviewedAt))} ${state==='rejected'?'拒绝':'批准'}了申请</small>`;
       if(r.original && (r.original.content!==r.content || r.original.title!==r.title)) body+=`<details><summary>查看原申请</summary>${viewRecord(r.original)}</details>`;
       let controls='';
       if(reviewing) controls=button('policy-review',r.operation==='retire'?'审批废除':'审阅并批准',r.id,'small primary')+button('policy-reject','拒绝',r.id);
@@ -377,7 +437,7 @@ const peopleUI = (() => {
   });
   async function click(action,id,el) {
     try {
-      if(el.form?.dataset.form==='project-settings' && ['role-templates','project-rules'].includes(action)) unsavedSettings=projectValues(el.form);
+      if(el?.form?.dataset.form==='project-settings' && ['role-templates','project-rules','project-memories'].includes(action)) unsavedSettings=projectValues(el.form);
       switch(action) {
         case 'project-new': createProject();break;
         case 'project-back': step(el.form,0);break;
@@ -388,6 +448,9 @@ const peopleUI = (() => {
         case 'profile-save-template': await saveTemplate(el);break;
         case 'profile-generate': await generate(el);break;
         case 'worker-memory': memories(id);break;
+        case 'project-memories': memories();break;
+        case 'memory-review':
+        case 'memory-reject': reviewMemory(memory(id),action==='memory-review',el.dataset.scope==='project');break;
         case 'memory-new': editMemory(person(id));break;
         case 'memory-edit': editMemory(person(memory(id).workerId),memory(id));break;
         case 'memory-share': share(memory(id),false);break;
@@ -443,9 +506,9 @@ const peopleUI = (() => {
           break;
         }
         const settings={...waveValues(f),sharedWorkspace:f.elements.sharedWorkspace.checked};
-        await send('project.create',{name,description:value('description'),baseDir,settings,pm:workerValues(f,true)},'项目已创建',p=>{
+        await send('project.create',{name,description:value('description'),baseDir,settings,mainChat:true,pm:workerValues(f,true)},'项目已创建',p=>{
           projectId=p.id;
-          tab='workers';meetingId=newRoom;taskId='';
+          tab=p.mainTopicId?'home':'workers';meetingId=newRoom;taskId='';
           chooseWorker(p.pmId);
           sessionStorage.setItem('alaya.tab',tab);
           close();
@@ -473,6 +536,13 @@ const peopleUI = (() => {
         await send('template.delete',{templateId:id},'',templates);break;
       case 'memory-edit':
         await send('memory.save',{projectId,workerId:f.dataset.worker,id:id||undefined,kind:value('kind'),title,content},'',()=>memories(f.dataset.worker));break;
+      case 'memory-review':
+      case 'memory-reject': {
+        const approved=type==='memory-review';
+        await send('memory.resolve',{projectId,workerId:f.dataset.worker,id,approved,...(approved?{kind:value('kind'),title,content}:{})},
+          approved?'已采纳个人记忆':'已拒绝记忆建议',()=>memories(f.dataset.scope==='project'?undefined:f.dataset.worker));
+        break;
+      }
       case 'memory-delete':
         await send('memory.delete',{projectId,id},'',m=>memories(m.workerId));break;
       case 'memory-share':
@@ -490,5 +560,5 @@ const peopleUI = (() => {
     }
     return true;
   }
-  return {click,submit,pending};
+  return {click,submit,pending,pendingMemories};
 })();

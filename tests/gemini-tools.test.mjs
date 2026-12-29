@@ -86,6 +86,34 @@ test('清单限于当前授权目录，排除敏感文件、内部目录和文�
   assert.doesNotMatch(s,/本职\.md/);
 });
 
+test('探索执行只允许本话题的文件工具和已授权且明确请求的普通测试，不暴露主项目资料、清单或 Unity',t=>{
+  const {root}=fixture(t);
+  const project=join(root,'Projects','main');
+  const cwd=join(root,'Explorations','p','topic','Workspace');
+  mkdirSync(cwd,{recursive:true});
+  const store={projectDir:()=>project,runDir:()=>cwd,rows:()=>assert.fail('不能遍历其他工位')};
+  const worker={id:'e',projectId:'p',toolProfile:'development',terminalSandbox:false,
+    allowedCommands:['npm test','node --test','npm run build','Unity -batchmode -projectPath . -runTests -testPlatform EditMode -logFile results.log']};
+  const run={kind:'room-work',projectId:'p',workerId:'e',roomId:'topic',sandboxId:'topic',exploration:true,terminalSandbox:false};
+  const produce=(displayPrompt,mode='auto',changes={})=>geminiPolicy(store,{...worker,executionMode:mode},{...run,displayPrompt,...changes},cwd);
+  const test=produce('查看项目目录，运行测试并构建工程');
+  assert.deepEqual(test.commands,['npm test','node --test']);
+  assert.equal(test.inventory,undefined);
+  assert.equal(test.settings.enableTerminalSandbox,true);
+  assert.equal(test.settings.allowNonWorkspaceAccess,false);
+  const local=cwd.replaceAll('\\','/'),main=project.replaceAll('\\','/');
+  const {allow,deny}=test.settings.permissions;
+  assert.deepEqual(allow,['read_file('+local+')','write_file('+local+')','command(regex:^npm test$)','command(regex:^node --test$)']);
+  for(const v of ['write_file('+local+'/.inputs)','read_file('+main+')','write_file('+main+')','mcp(*)','read_url(*)','execute_url(*)'])
+    assert.ok(deny.includes(v));
+  for(const p of [produce('编写文件'),produce('写入文件，禁止运行测试','strict'),produce('运行测试','files')]) {
+    assert.deepEqual(p.commands,[]);
+    assert.ok(p.settings.permissions.deny.includes('command(*)'));
+  }
+  for(const change of [{roomId:'another'},{shared:true},{exploration:false},{isolated:true}])
+    assert.throws(()=>produce('编写文件','auto',change),{code:'permission'});
+});
+
 test('不收录硬链接和目录链接，拒绝被替换为链接的资料根目录',t=>{
   const {root,policy}=fixture(t);
   const docs=join(root,'Docs'),external=join(root,'Management');

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -46,13 +47,14 @@ for await (const line of lines) {
 }
 `
 
-function mockCli(t, script) {
+function mockCli(t, script, launch) {
   const nativeSpawn = childProcess.spawn
   const replacement = t.mock.method(childProcess, 'spawn', (_cmd, args, options) => {
     assert.deepEqual(args, ['app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0'])
     assert.equal(options.env.DEEPSEEK_API_KEY, undefined)
     for (const name of Object.keys(options.env)) assert.doesNotMatch(name,/^CODEX_(INTERNAL_ORIGINATOR_OVERRIDE|THREAD_ID|SESSION_ID|TOOL_CALL_ID)$/i)
-    return nativeSpawn(process.execPath, ['--input-type=module', '-e', script], options)
+    const start=(binary=process.execPath)=>nativeSpawn(binary, ['--input-type=module', '-e', script], options)
+    return launch ? launch(options, start) : start()
   })
   syncBuiltinESMExports()
   t.after(() => { replacement.mock.restore(); syncBuiltinESMExports() })
@@ -469,6 +471,128 @@ async function simulateMeeting(scenario) {
     notify('item/completed',{item:{id:'answer',type:'agentMessage',phase:'final_answer',text:turnId}})
     notify('turn/completed',{turnId:undefined,turn:{id:turnId,status:'completed'}})
   }
+}
+
+async function temporaryCli(t,scenario) {
+  const cwd=await mkdtemp(path.join(tmpdir(),'alaya-codex-env-'))
+  const variables=env=>[env.TEMP,env.TMP,env.TMPDIR]
+  const parent=variables(process.env),starts=[],pools=[]
+  t.after(async()=>{
+    for(const pool of pools) pool.shutdown()
+    const signal=AbortSignal.timeout(10000)
+    while(pools.some(pool=>pool.draining)) await timers.setTimeout(10,undefined,{signal})
+    await rm(cwd,{recursive:true,force:true})
+  })
+  const script=`
+    import {readFileSync,writeFileSync} from 'node:fs'
+    import {tmpdir} from 'node:os'
+    import {join} from 'node:path'
+    const {TEMP,TMP,TMPDIR}=process.env
+    writeFileSync(process.pid+'.json',JSON.stringify([TEMP,TMP,TMPDIR,tmpdir()]))
+    const marker=join(TEMP,'owner.txt')
+    writeFileSync(marker,String(process.pid),{flag:'wx'})
+    await (${simulateMeeting.toString()})(${JSON.stringify(scenario)})
+    // This runs after stdin EOF, during teardown of the actual process.
+    writeFileSync(process.pid+'.end',readFileSync(marker))
+  `
+  mockCli(t,script,({env},start)=>{
+    assert.deepEqual(variables(process.env),parent)
+    const dir=env.TEMP
+    assert.ok(dir && path.isAbsolute(dir) && existsSync(dir))
+    assert.deepEqual(variables(env),[dir,dir,dir])
+    assert.notEqual(path.resolve(dir),path.resolve(tmpdir()))
+    assert.notEqual(path.resolve(dir),path.resolve(cwd))
+    const entry={dir}
+    starts.push(entry)
+    if(scenario==='throw') throw new Error('mock spawn failure')
+    const child=start(scenario==='missing'?path.join(cwd,'missing-cli.exe'):undefined)
+    entry.pid=child.pid
+    entry.disconnect=()=>child.kill()
+    // Registered before the production listener, so even synchronous cleanup
+    // on close is allowed, but cleanup on turn completion or exit is not.
+    entry.closed=new Promise(resolve=>child.once('close',()=>resolve(existsSync(dir))))
+    return child
+  })
+  function client() {
+    const pool=createMeetingSessions()
+    pools.push(pool)
+    let threadId
+    const run=async(options={})=>{
+      const result=await runAgent({engine:'codex',workerId:'worker',unattended:true,cwd,threadId,
+        meetingSession:{pool,roomId:'room',topic:'host'},prompt:'临时目录测试',
+        signal:AbortSignal.timeout(15000),...options})
+      threadId=result.threadId
+      return result.text
+    }
+    return {run,release:()=>pool.releaseThread(threadId)}
+  }
+  async function checkActive({dir,pid}) {
+    const observed=JSON.parse(await readFile(path.join(cwd,pid+'.json'),'utf8'))
+    assert.deepEqual(observed.map(v=>path.resolve(v)),Array(4).fill(path.resolve(dir)))
+    assert.equal(await readFile(path.join(dir,'owner.txt'),'utf8'),String(pid))
+    assert.deepEqual(variables(process.env),parent)
+  }
+  async function checkRemoved({dir,pid,closed}) {
+    if(pid) {
+      assert.equal(await closed,true,'进程 close 前临时目录不应消失')
+      if(!['disconnect','idle'].includes(scenario)) assert.equal(await readFile(path.join(cwd,pid+'.end'),'utf8'),String(pid))
+    }
+    const signal=AbortSignal.timeout(5000)
+    while(existsSync(dir)) await timers.setTimeout(10,undefined,{signal})
+    assert.deepEqual(variables(process.env),parent)
+  }
+  return {starts,client,checkActive,checkRemoved}
+}
+
+test('Codex 临时目录按进程隔离，暖复用保留文件，关闭一条连接不影响另一条',async t=>{
+  const {starts,client,checkActive,checkRemoved}=await temporaryCli(t,'reuse')
+  const a=client(),b=client()
+  assert.deepEqual(await Promise.all([a.run(),b.run()]),['turn-1','turn-1'])
+  assert.equal(starts.length,2)
+  assert.notEqual(await realpath(starts[0].dir),await realpath(starts[1].dir))
+  for(const entry of starts) await checkActive(entry)
+  assert.equal(await a.run(),'turn-2')
+  assert.equal(starts.length,2)
+  await a.release()
+  // Concurrent launches need not arrive in call order.
+  const first=await Promise.race(starts.map(async s=>{await s.closed;return s}))
+  await checkRemoved(first)
+  const remaining=starts.find(s=>s!==first)
+  await checkActive(remaining)
+  assert.equal(await b.run(),'turn-2')
+  assert.equal(starts.length,2)
+  await b.release()
+  await checkRemoved(remaining)
+})
+
+test('Codex 临时目录在空闲暖连接意外退出时清理，不等待下一轮或连接池关闭',async t=>{
+  const {starts,client,checkActive,checkRemoved}=await temporaryCli(t,'idle')
+  const {run}=client()
+  await run()
+  const [idle]=starts
+  await checkActive(idle)
+  assert.ok(idle.disconnect())
+  await checkRemoved(idle)
+})
+
+for(const scenario of ['throw','missing','disconnect','cancel']) {
+  test('Codex 临时目录在启动失败、异常退出或取消后清理 '+scenario,async t=>{
+    const {starts,client,checkActive,checkRemoved}=await temporaryCli(t,scenario)
+    const {run}=client()
+    if(scenario==='throw'||scenario==='missing') {
+      await assert.rejects(run(),scenario==='throw'?/mock spawn failure/:/启动失败|ENOENT/)
+    } else {
+      await run()
+      await checkActive(starts[0])
+      const controller=new AbortController()
+      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])
+      await assert.rejects(run({signal,onSteer:fn=>{
+        if(fn && scenario==='cancel') controller.abort(new Error('cancelled in turn'))
+      }}),scenario==='cancel'?/cancelled in turn/:/CLI 已退出/)
+    }
+    assert.equal(starts.length,1)
+    await checkRemoved(starts[0])
+  })
 }
 
 async function meetingCli(t,scenario,simulator=simulateMeeting) {

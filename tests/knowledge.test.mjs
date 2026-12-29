@@ -56,10 +56,11 @@ test('六个游戏模板独立于管理权限，工作目录不包含个人记�
   assert.ok(existsSync(join(p.workspace,'Knowledge','TECHNICAL.md')));
 });
 
-test('模型可自主总结个人经验，无法指定目标员工、提升权限或写入模板', t=>{
-  const {k,project,hire,run,learn,row}=fixture(t);
+test('员工建议须经用户确认，不能指定目标、提升权限、写入文档或提前交接', t=>{
+  const {k,project,hire,run,learn,row,action}=fixture(t);
   const p=project(),w=hire(p),other=hire(p),r=run(w);
-  const text='制作完毕。\n'+marker('memory',{...memory,workerId:other.id,pmId:w.id,source:'manual',id:p.id});
+  const text='制作完毕。\n'+marker('memory',{...memory,workerId:other.id,pmId:w.id,source:'manual',id:p.id,
+    approved:true,status:'approved',reviewedBy:'user',taskId:p.id,runId:p.id});
   assert.equal(learn(w,r,text),'制作完毕。');
   learn(w,r,text);
   assert.equal(k.state().memories.length,1);
@@ -67,17 +68,99 @@ test('模型可自主总结个人经验，无法指定目标员工、提升权�
   assert.equal(m.source,'auto');
   assert.equal(m.workerId,w.id);
   assert.equal(m.runId,r.id);
+  assert.equal(m.taskId,undefined);
+  assert.equal(m.status,'pending');
+  assert.equal(m.reviewedBy,undefined);
   assert.equal(row('projects',p.id).pmId,p.pmId);
   assert.ok(k.state().templates.every(t=>t.experience.length===0));
-  assert.ok(read(w.workspace,'Memory','LESSONS.md').includes(memory.content));
-  assert.ok(k.prompt(w,r).includes(memory.content));
+  assert.ok(!read(w.workspace,'Memory','LESSONS.md').includes(memory.content));
+  assert.ok(!k.prompt(w,r).includes(memory.content));
+  const review={projectId:p.id,workerId:w.id,id:m.id,approved:true};
+  assert.throws(()=>action('memory.save',{...memory,...review}),/已生效/);
+  assert.throws(()=>action('memory.delete',review),/待确认/);
+  assert.throws(()=>action('memory.inherit',{...review,templateId:k.state().templates[0].id}),/已生效/);
+  assert.throws(()=>action('memory.resolve',{...review,projectId:project().id}),/不属于/);
+  assert.throws(()=>action('memory.resolve',{...review,workerId:other.id}),/不属于/);
+  assert.throws(()=>action('memory.resolve',{...review,approved:'yes'}),/参数/);
+  assert.throws(()=>action('memory.resolve',{...review,content:'  '}),/记忆内容/);
+  assert.throws(()=>action('memory.resolve',{...review,kind:'__proto__'}),/记忆类别/);
+  action('worker.profile',{workerId:w.id,skills:'更新技能'});
+  assert.ok(!read(w.workspace,'Memory','MEMORY.md').includes(memory.content));
+  const saved=action('memory.resolve',{...review,kind:'preference',title:'窄屏菜单',content:'在 360 像素下核对布局。'});
+  assert.equal(saved.status,'approved');
+  assert.equal(saved.reviewedBy,'user');
+  assert.ok(saved.reviewedAt);
+  assert.equal(saved.runId,r.id);
+  assert.deepEqual(saved.original,memory);
+  assert.ok(read(w.workspace,'Memory','PREFERENCES.md').includes(saved.content));
+  assert.ok(!read(w.workspace,'Memory','LESSONS.md').includes(memory.content));
+  assert.ok(k.prompt(w,r).includes(saved.content));
+  assert.ok(!k.prompt(w,r).includes(memory.content));
+  assert.ok(!k.prompt(other,run(other)).includes(saved.content));
   assert.ok(!k.prompt(other,run(other)).includes(memory.content));
+  const copied=action('memory.inherit',{...review,templateId:k.state().templates[0].id}).experience[0];
+  assert.equal(copied.content,saved.content);
+  assert.equal(copied.original,undefined);
+  assert.throws(()=>action('memory.resolve',review),/已处理/);
+  action('memory.delete',review);
+  assert.equal(row('memories',m.id).original,undefined);
   assert.throws(()=>learn(other,r,text),/不匹配/);
+});
+
+test('拒绝后保留来源，不进入提示或文档，旧版记忆与手动记忆继续直接生效', t=>{
+  const {k,project,hire,run,learn,store,action}=fixture(t);
+  const p=project(), w=hire(p), r=run(w);
+  const legacy=store.add('memories',{projectId:p.id,workerId:w.id,source:'auto',...memory,content:'旧版记忆'});
+  learn(w,r,marker('memory',memory));
+  const proposal=k.state().memories.find(m=>m.status==='pending');
+  const rejected=action('memory.resolve',{id:proposal.id,approved:false,content:'拒绝时不修改建议'});
+  assert.equal(rejected.status,'rejected');
+  assert.equal(rejected.content,memory.content);
+  assert.equal(rejected.runId,r.id);
+  assert.throws(()=>action('memory.resolve',{id:proposal.id,approved:true}),/已处理/);
+  assert.throws(()=>action('memory.inherit',{id:proposal.id,templateId:k.state().templates[0].id}),/已生效/);
+  const manual=action('memory.save',{workerId:w.id,...memory,status:'pending',source:'auto',content:'手动经验'});
+  assert.equal(manual.status,'approved');
+  assert.equal(manual.source,'manual');
+  for(const text of [k.prompt(w,r),read(w.workspace,'Memory','MEMORY.md')]) {
+    assert.ok(text.includes(legacy.content));
+    assert.ok(text.includes(manual.content));
+    assert.ok(!text.includes(memory.content));
+  }
+  action('memory.delete',{id:rejected.id});
+  assert.equal(k.state().memories.length,2);
+});
+
+test('关闭个人记忆后跳过加载与个人提议，探索执行不采集任何知识，项目规范照常生效', t=>{
+  const {k,project,hire,run,learn,action}=fixture(t);
+  const p=project(), w=hire(p), r=run(w);
+  action('memory.save',{workerId:w.id,...memory});
+  const text=['完成',marker('memory',{...memory,content:'个人备忘'}),marker('policy',rule)].join('\n');
+  const off={...r,noPersonalMemory:true};
+  assert.ok(!k.prompt(w,off).includes(memory.content));
+  assert.ok(!k.prompt(w,off).includes('<memory>'));
+  assert.ok(k.prompt(w,off).includes('<policy>'));
+  assert.equal(learn(w,off,text),'完成');
+  assert.equal(k.state().memories.length,1);
+  assert.equal(k.state().policies.length,1);
+  action('policy.resolve',{id:k.state().policies[0].id,approved:true});
+  assert.ok(k.prompt(w,off).includes(rule.content));
+  for(const noPersonalMemory of [false,true]) {
+    const explore={...r,exploration:true,noPersonalMemory};
+    assert.doesNotMatch(k.prompt(w,explore),/<memory>|<policy>/);
+    assert.ok(k.prompt(w,explore).includes(rule.content));
+    assert.equal(k.prompt(w,explore).includes(memory.content),!noPersonalMemory);
+    assert.equal(learn(w,explore,text.replace(rule.content,'探索提议')),'完成');
+  }
+  assert.equal(k.state().memories.length,1);
+  assert.equal(k.state().policies.length,1);
 });
 
 test('结构标签只作为提议解析，不抛弃正文，不破坏其他协助指令', t=>{
   const {k,project,hire,run,learn}=fixture(t);
   const w=hire(project()),r=run(w);
+  assert.equal(k.stripSuggestions('已完成。\r\n'+marker('memory',memory)+'\r\n'+marker('policy',rule)),'已完成。');
+  assert.deepEqual(k.state().policies,[]);
   assert.equal(learn(w,r,'正常回复\n<memory>bad</memory>'),'正常回复');
   assert.equal(learn(w,r,'<memory>无标题</memory>\n<support-request>画背景</support-request>'),'<support-request>画背景</support-request>');
   assert.equal(learn(w,r,marker('memory',{...memory,kind:'__proto__'})),'');
@@ -263,7 +346,7 @@ test('项目未选择模板时自动使用游戏制作人，显式自定义岗�
   } finally {studio.shutdown();}
 });
 
-test('会议工作中的个人经验留在员工记忆中，会议和交付文件不包含记忆标记', async t=>{
+test('会议工作中的个人经验待确认，会议、正式记忆和交付文件不包含提议', async t=>{
   const {store,row,k}=fixture(t);
   let worker;
   let prompted=false,leaked=false;
@@ -293,6 +376,9 @@ test('会议工作中的个人经验留在员工记忆中，会议和交付文�
     assert.equal(prompted,true);
     assert.equal(leaked,false);
     assert.equal(k.state().memories[0].workerId,worker.id);
+    assert.equal(k.state().memories[0].status,'pending');
+    assert.equal(k.state().memories[0].roomId,room.id);
+    assert.ok(!read(worker.workspace,'Memory','MEMORY.md').includes(memory.content));
     assert.equal(saved.entries.find(e=>e.role==='worker').text,'验收测试完成。');
     assert.equal(readFileSync(store.file(saved.resultArtifactIds[0]),'utf8'),'验收测试完成。');
   } finally {studio.shutdown();}

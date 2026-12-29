@@ -61,11 +61,14 @@ export function createDesktopAccess({store,askApproval,event}) {
     for(const [id,entry] of grants) if(match(entry)) grants.delete(id);
   }
   function forRun(run,signal) {
+    // Project topics can span the whole life of a project. Manual consent
+    // covers one execution there, even though the topic has a task record.
+    const taskScoped=!!run.taskId&&!run.topicRun;
     let pending,denied=false,reported=false;
     const worker=()=>store.get('workers',run.workerId);
     const active=()=>!signal.aborted && ['running','waiting'].includes(store.get('runs',run.id)?.status);
     let allowedHere=false;
-    const granted=()=>run.taskId ? grants.has(key(run)) : allowedHere;
+    const granted=()=>taskScoped ? grants.has(key(run)) : allowedHere;
     async function reserve(combined) {
       if(!await acquire(run.id,combined)) return false;
       if(active() && !combined.aborted && (granted() || worker()?.computerUseAutoApprove===true)) return true;
@@ -84,7 +87,7 @@ export function createDesktopAccess({store,askApproval,event}) {
         return reserve(combined);
       }
       const target=name===app ? app : name+'（'+app+'）';
-      const duration=run.taskId?'本任务':'本轮对话';
+      const duration=taskScoped?'本任务':'本轮对话';
       const description=w.name+' 请求操作电脑，首个应用为 '+target+'。\n'+
         '批准后，该员工在'+duration+'内可以查看应用窗口、将截图交给模型、操作键盘和鼠标。访问其他应用不再询问。请留意前台窗口。';
       const yes=await askApproval(run,description,combined,'computer-use');
@@ -92,7 +95,7 @@ export function createDesktopAccess({store,askApproval,event}) {
       denied=!yes;
       reported=true;
       if(yes) {
-        if(run.taskId) grants.set(key(run),{projectId:run.projectId,workerId:run.workerId,taskId:run.taskId});
+        if(taskScoped) grants.set(key(run),{projectId:run.projectId,workerId:run.workerId,taskId:run.taskId});
         else allowedHere=true;
       }
       event(run.id,yes?'已批准该员工在'+duration+'内操作电脑':'电脑操作被拒绝，本轮不再申请');

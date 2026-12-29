@@ -285,7 +285,8 @@ const conversations = (() => {
       <h2>${e(w.name)}${pm?' <span class="badge active">PM</span>':''}</h2>
       <small>${e(w.templateName && w.templateName!=='自定义岗位'?w.templateName:short(w.role,30))} · ${e(workerDriver(w))}</small>
       </div><div class="actions">
-      ${w.dismissedAt||syncUI.readOnly()||pm?'':button('member-start','新建任务',w.id,'small primary')}
+      ${w.dismissedAt||syncUI.readOnly()||!data.capabilities?.topics?'':button('topic-new','独立对话',w.id,'small primary')}
+      ${w.dismissedAt||syncUI.readOnly()||pm?'':button('member-start','新建任务',w.id,'small')}
       ${w.dismissedAt?badge('已离职'):btn('queue','任务队列'+(n?' '+n:''),w.id)}
       </div></header>
       ${jobs}`;

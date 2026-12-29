@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { meetingThreadKey } from './room-context.mjs';
+import { meetingThreadKey, passiveText } from './room-context.mjs';
 import { collectChildUsage } from './codex-child-usage.mjs';
 import { collectGeminiUsage } from './gemini-usage.mjs';
 
@@ -37,18 +37,66 @@ function aggregate(records) {
 }
 const consistent=(u,reported)=>reported && fields.every(k=>reported[k]==null || u[k]==null || u[k]===reported[k]);
 
-function prepare({room,project,workers,runs,now},warnings) {
+function runDirectory(r,w,{room,project,discussionRoot,explorationRoot}) {
+  if(room.mode==='topic') {
+    if(r.readWorkspace && (!r.projectChat || r.shared || r.isolated ||
+      (r.readWorkspace==='exploration')!==!!r.sandboxId || (r.exploration && !r.sandboxId))) return null;
+    if(r.sandboxId) return explorationRoot && r.exploration && r.sandboxId===r.roomId &&
+      validId(project.id) && validId(r.roomId) && join(explorationRoot,project.id,r.roomId,'Workspace');
+    if(r.projectChat) {
+      if(!r.readWorkspace) return discussionRoot && validId(project.id) && validId(r.workerId) &&
+        join(discussionRoot,project.id,r.workerId);
+      if(r.readWorkspace==='shared') return project.workspace && join(project.workspace,'Shared','Workspace');
+      if(r.readWorkspace!=='personal') return null;
+    }
+  }
+  if(r.shared) return project.workspace && join(project.workspace,'Shared',r.isolated?'Run-'+r.id:'Workspace');
+  const home=w?.workspace || (project.workspace && w?.employeeNo && join(project.workspace,'Employees',w.employeeNo));
+  return home && join(home,'Workspace');
+}
+
+// Resuming after a permission change or split keeps the original session_meta.cwd.
+// Keep only verified locations and dates, never prompts or turns from other topics.
+export function topicUsageHistory(input,projectRuns=input.runs) {
+  const {project,workers,runs}=input;
+  const staff=new Map(workers.filter(w=>w.projectId===project.id).map(w=>[w.id,w]));
+  const linked=new Set(runs.filter(r=>r.projectId===project.id && r.roomId===input.room.id && validId(r.codexThreadId))
+    .map(r=>r.codexThreadId));
+  const threadStarts=new Map(),threadWorkspaces=new Map();
+  for(const r of projectRuns) {
+    const thread=r.codexThreadId,key=r.workerId+':'+thread,w=staff.get(r.workerId);
+    const start=Date.parse(r.startedAt);
+    if(r.projectId!==project.id || !linked.has(thread) || !Number.isFinite(start)) continue;
+    if(!threadStarts.has(thread) || start<Date.parse(threadStarts.get(thread))) threadStarts.set(thread,r.startedAt);
+    if(!w || (r.engine || w.engine)!=='codex') continue;
+    const dir=runDirectory(r,w,input);
+    if(!dir) continue;
+    const cwd=normalize(dir);
+    if(!threadWorkspaces.has(key)) threadWorkspaces.set(key,new Map());
+    const paths=threadWorkspaces.get(key);
+    paths.set(cwd,Math.min(paths.get(cwd) ?? Infinity,start));
+  }
+  return {threadStarts,threadWorkspaces};
+}
+
+function prepare(input,warnings) {
+  const {room,project,workers,runs,now,threadWorkspaces}=input;
   if(!room?.id || !project?.id || room.projectId!==project.id) throw new Error('会议与项目归属不符');
   const staff=new Map(workers.filter(w=>w.projectId===project.id).map(w=>[w.id,w]));
-  const order=new Map((room.runIds || []).map((id,i)=>[id,i]));
+  // A topic can inherit entries and runIds or give up its visible history.
+  // Only the original run owns the bill, even after a split or a retry.
+  const topic=room.mode==='topic';
+  const order=new Map((topic?[]:room.runIds || []).map((id,i)=>[id,i]));
   const selected=runs.filter(r=>r.projectId===project.id && r.roomId===room.id);
   const ids=new Set(selected.map(r=>r.id));
   for(const id of order.keys()) if(!ids.has(id)) warnings.add('会议运行列表存在缺失记录');
-  selected.sort((a,b)=>(order.get(a.id) ?? Infinity)-(order.get(b.id) ?? Infinity));
+  if(topic) selected.sort((a,b)=>Date.parse(a.createdAt || a.startedAt)-Date.parse(b.createdAt || b.startedAt));
+  else selected.sort((a,b)=>(order.get(a.id) ?? Infinity)-(order.get(b.id) ?? Infinity));
   return selected.map((r,i)=>{
     const w=staff.get(r.workerId);
     const engine=r.engine || w?.engine;
-    const phaseLabel=({package:'打包',slice:'切图',integrate:'工程接入',design:'设计'})[r.phase] || (r.visualReview?'视觉复核':undefined);
+    const phaseLabel=topic?(r.readWorkspace?'只读':r.projectChat?'对话':'执行'):
+      ({package:'打包',slice:'切图',integrate:'工程接入',design:'设计'})[r.phase] || (r.visualReview?'视觉复核':undefined);
     const run={index:i+1,id:r.id,worker:w?.name || '未知员工',workerId:r.workerId,employeeNo:w?.employeeNo,engine,
       phaseLabel,step:phaseLabel || (r.adjustment?'变更判断':steps[r.kind] || '会议任务'),kind:r.kind,status:r.status,revision:r.originalRevision || r.roomRevision,
       attempt:r.attempt ?? 1,createdAt:r.createdAt,startedAt:r.startedAt ?? null,endedAt:r.endedAt ?? null,
@@ -56,12 +104,13 @@ function prepare({room,project,workers,runs,now},warnings) {
       storedPromptChars:r.prompt?.length ?? 0,warnings:[]};
     if(order.size && !order.has(r.id)) run.warnings.push('会议运行列表未收录此工位');
     if(!w) run.warnings.push('本项目缺少员工资料');
-    const key=meetingThreadKey(r);
-    const home=w?.workspace || (project.workspace && w?.employeeNo && join(project.workspace,'Employees',w.employeeNo));
+    const thread=r.adjustment?r.assessmentThread:(engine==='gemini' ? r.geminiThreadId : r.codexThreadId) ||
+      (topic?undefined:room.threads?.[meetingThreadKey(r)]);
     const start=Date.parse(r.startedAt);
     const end=r.endedAt?Math.min(Date.parse(r.endedAt),now):now;
-    const directory=r.shared ? project.workspace && join(project.workspace,'Shared',r.isolated?'Run-'+r.id:'Workspace') : home && join(home,'Workspace');
-    const workspace=engine==='codex' && w && directory && start<=end ? normalize(directory) : null;
+    const directory=runDirectory(r,w,input);
+    const history=threadWorkspaces?.get(r.workerId+':'+thread);
+    const workspace=engine==='codex' && w && directory && start<=end && (!topic || validId(thread)) ? normalize(directory) : null;
     const records=[];
     if(engine!=='codex') {
       const u=usageOf(r.modelUsage);
@@ -70,23 +119,30 @@ function prepare({room,project,workers,runs,now},warnings) {
         if(engine==='gemini') run.responseCountUnknown=true;
       } else if(engine!=='gemini') run.warnings.push('此工位未提供可用的模型用量，未计入合计');
     }
-    const thread=r.adjustment?r.assessmentThread:(engine==='gemini' ? r.geminiThreadId : r.codexThreadId) || room.threads?.[key];
-    const sharedRoot=r.isolated && r.shared && workspace ? normalize(join(project.workspace,'Shared')) : null;
-    return {run,workspace,sharedRoot,start,end,thread,prompt:r.prompt,turns:[],records};
+    const sharedRoot=!topic && !r.sandboxId && r.isolated && r.shared && workspace ? normalize(join(project.workspace,'Shared')) : null;
+    const prompt=topic?passiveText(r.displayPrompt || r.prompt || ''):r.prompt;
+    return {run,workspace,history,sharedRoot,start,end,thread,prompt,topic,branch:topic && r.contextMode==='fork',turns:[],records};
   });
 }
 
 // Scan only the days, creation windows and known threads of this meeting.
-async function* candidates({sessionsDir,eligible,warnings}) {
+async function* candidates({sessionsDir,eligible,warnings,threadStarts}) {
   const days=new Set(),linked=new Set(eligible.map(x=>x.thread));
-  for(const {start,end} of eligible) {
+  for(const {start,end,thread} of eligible) {
+    const origin=local(threadStarts?.get(thread));
+    if(origin) days.add(origin.slice(0,10));
     for(let t=start;t<end+86400000;t+=86400000) days.add(shanghai.format(new Date(Math.min(t,end))).slice(0,10));
   }
   for(const date of days) {
     const dir=join(sessionsDir,...date.split('-'));
     let names;
     try { names=await readdir(dir,{withFileTypes:true}); }
-    catch { warnings.add('无法读取会话目录，部分用量可能缺失'); continue; }
+    catch (error) {
+      // A resumed topic can add a turn to yesterday's file without creating
+      // today's directory. Unmatched runs are still flagged individually.
+      if(error.code!=='ENOENT' || !eligible.every(x=>x.topic)) warnings.add('无法读取会话目录，部分用量可能缺失');
+      continue;
+    }
     for(const entry of names.sort((a,b)=>a.name.localeCompare(b.name))) {
       if(!entry.isFile()) continue;
       const m=entry.name.match(/^rollout-(\d{4}-\d{2}-\d{2})T(\d\d)-(\d\d)-(\d\d)-([\w-]+)\.jsonl$/i);
@@ -166,7 +222,8 @@ async function inspect(path,ctx) {
         const cwd=normalize(p.cwd);
         // A resumed rollout keeps the first turn's cwd in session_meta.
         // Accept another copy only for this same project and native thread.
-        owners=eligible.filter(x=>x.workspace===cwd || (x.sharedRoot && x.thread===p.id &&
+        owners=eligible.filter(x=>x.workspace===cwd || (x.thread===p.id && x.history?.get(cwd)<=x.start) ||
+          (x.sharedRoot && x.thread===p.id &&
           normalize(join(cwd,'..'))===x.sharedRoot && /[\\/](workspace|run-[\w-]+)$/i.test(cwd)));
         if(!owners.length) return;
         meta=p;
@@ -181,7 +238,7 @@ async function inspect(path,ctx) {
       if(type==='event_msg' && p.type==='task_started') {
         turn=null;
         if(!validId(p.turn_id) || (meta.forked_from_id && time<Date.parse(meta.timestamp))) continue;
-        const matches=owners.filter(x=>x.start<=time && time<=x.end);
+        const matches=owners.filter(x=>x.start<=time && time<=x.end && (!x.topic || x.thread===meta.id));
         if(matches.length>1) warnings.add('工位时间重叠，无法唯一关联回合');
         if(matches.length!==1) continue;
         const owner=matches[0];
@@ -217,7 +274,7 @@ async function inspect(path,ctx) {
   }
 }
 
-function summarize({run,turns,records}) {
+function summarize({run,turns,records,topic,thread,branch}) {
   records.sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp));
   const usage=aggregate(records);
   const primary=records.filter(r=>!r.childThreadId);
@@ -236,19 +293,22 @@ function summarize({run,turns,records}) {
   const byModel=Array.from(Map.groupBy(records,r=>r.model),([model,items])=>({
     model,usage:aggregate(items),responses:items.length
   }));
+  const geminiId=run.geminiThreadId || (topic && run.engine==='gemini' && validId(thread) && thread);
   return {...run,source,model:byModel.map(x=>x.model).filter(Boolean).join(' / '),byModel,responses:records.length,usage,
     primaryUsage:aggregate(primary),childUsage:aggregate(children),childResponses:children.length,children:run.children || [],
     first:primary.at(0) ?? null,last:primary.at(-1) ?? null,promptChars:sum('promptChars'),skillChars:sum('skillChars'),
-    newFork:turns.some(t=>t.newFork),forkedFrom:unique(turns.map(t=>t.forkedFrom).filter(Boolean)),
-    threadIds:run.geminiThreadId?[run.geminiThreadId]:unique(turns.map(t=>t.thread)),turnIds:turns.map(t=>t.id),warnings:unique(run.warnings)};
+    newFork:(branch && validId(thread)) || turns.some(t=>t.newFork),forkedFrom:unique(turns.map(t=>t.forkedFrom).filter(Boolean)),
+    threadIds:geminiId?[geminiId]:unique(turns.map(t=>t.thread)),turnIds:turns.map(t=>t.id),warnings:unique(run.warnings)};
 }
 
-export async function measureMeeting({room,project,workers,runs:allRuns,sessionsDir,geminiDir,now=Date.now()}) {
+export async function measureMeeting(input) {
+  const {room,project,sessionsDir,geminiDir,now=Date.now()}=input;
   const warnings=new Set();
   const audit={sessionFiles:0,inherited:0,duplicates:0,childThreads:0,verifiedTurns:0};
-  const selected=prepare({room,project,workers,runs:allRuns,now},warnings);
+  const history=room?.mode==='topic' && !input.threadWorkspaces ? topicUsageHistory(input) : {};
+  const selected=prepare({...history,...input,now},warnings);
   const ctx={sessionsDir:sessionsDir || join(process.env.CODEX_HOME || join(homedir(),'.codex'),'sessions'),
-    eligible:selected.filter(x=>x.workspace),children:[],now,warnings,audit,seen:new Map()};
+    eligible:selected.filter(x=>x.workspace),children:[],now,warnings,audit,seen:new Map(),threadStarts:input.threadStarts ?? history.threadStarts};
   for await(const path of candidates(ctx)) {
     try {await inspect(path,ctx);}
     catch {warnings.add('读取会话失败，部分用量可能缺失');}
@@ -270,10 +330,12 @@ export async function measureMeeting({room,project,workers,runs:allRuns,sessions
     if(r.cacheUnknown) totals.cacheUnknown=true;
     if(r.responseCountUnknown) totals.responseCountUnknown=true;
   }
-  if(!runs.length) warnings.add('本次会议没有工位运行记录');
+  const topic=room.mode==='topic';
+  if(!runs.length && !topic) warnings.add('本次会议没有工位运行记录');
   const inProgress=['planning','working','running'].includes(room.status) || runs.some(r=>active.has(r.status));
-  return {meetingId:room.id,projectId:project.id,project:project.name,title:room.title,status:room.status,
-    asOf:new Date(now).toISOString(),inProgress,scope:'Codex 按响应去重，子智能体归入发起工位。Gemini 优先采用工位上报，缺失时从本机会话核对。仅含能归属的模型用量，不含单独的工具费用。',
+  const scope=topic?'仅统计本话题发起的对话与执行。分支继承的历史用量只计入原话题。':'';
+  return {meetingId:room.id,projectId:project.id,project:project.name,title:room.title,status:room.status,mode:room.mode,archived:!!room.archived,
+    asOf:new Date(now).toISOString(),inProgress,scope:scope+'Codex 按响应去重，子智能体归入发起工位。Gemini 优先采用工位上报，缺失时从本机会话核对。仅含能归属的模型用量，不含单独的工具费用。',
     warnings:[...warnings],audit,totals,runs};
 }
 
@@ -293,8 +355,9 @@ export function childUsageCsv({runs}) {
   return serializeCsv([header,...rows]);
 }
 
-export function usageCsv({runs,totals}) {
+export function usageCsv({runs,totals,mode}) {
   const header='序号,员工,步骤,工位状态,本地开始时间(上海),工位运行ID,实际模型,模型响应次数,输入token(含缓存),其中缓存命中输入token,未缓存输入token,输出token(含推理),其中推理输出token,总token,未缓存输入加输出token,首响应输入,首响应缓存输入,末响应输入,末响应输出,本轮用户提示字符(不含环境与技能),附加技能说明字符,会议修订号,尝试次数,会话ID,回合ID,本轮新分支,本地结束时间(上海)'.split(',');
+  if(mode==='topic') header[21]='话题修订号';
   header.push('用量来源','主工位Token','子智能体数','子响应数','其中子智能体Token','子会话ID','其中Gemini压缩Token','核对提示');
   const counts=({responses,usage:u,responseCountUnknown})=>responses?[responseCountUnknown?'':responses,
     u.input_tokens,u.cached_input_tokens,u.uncached_input_tokens,u.output_tokens,u.reasoning_output_tokens,
@@ -305,7 +368,7 @@ export function usageCsv({runs,totals}) {
     return [r.index,r.worker,r.step,r.status,r.startShanghai,r.id,r.model,...counts(r),
       first?.input_tokens,r.cacheUnknown?'':first?.cached_input_tokens,last?.input_tokens,last?.output_tokens,
       measured?r.promptChars:'',measured?r.skillChars:'',r.revision,r.attempt,r.threadIds.join(' / '),r.turnIds.join(' / '),
-      measured?(r.newFork?'是':'否'):'',r.endShanghai,r.source,r.primaryUsage.total_tokens,
+      r.newFork?'是':measured?'否':'',r.endShanghai,r.source,r.primaryUsage.total_tokens,
       measured?r.children.length:null,measured?r.childResponses:null,r.childUsage.total_tokens,
       r.children.map(c=>c.threadId).join(' / '),r.geminiCompactionUsage?.total_tokens,r.warnings.join(' / ')];
   });

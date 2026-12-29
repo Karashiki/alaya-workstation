@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { antigravityBinary, codexEnvironment as cliEnvironment, defaultGeminiModel, geminiFamily } from './models.mjs'
+import { startAcp } from './agy-acp.mjs'
+import { geminiExplorationSettings } from './worker-policy.mjs'
+import { VERSION, compareVersions, isVersion } from './version.mjs'
 
 function failure(code, message, flags) {
   return Object.assign(new Error(message), { code }, flags)
@@ -55,6 +58,112 @@ function singleTurnUsage({ num_turns, usage, model }) {
   return result
 }
 
+// agy acp reports fresh input separately from cache reads on session/prompt.
+// usage_update.used is context occupancy and /usage includes inherited history.
+function acpUsage(usage, model) {
+  if (!usage) return
+  const {inputTokens, outputTokens, totalTokens, cachedReadTokens = 0, cachedWriteTokens, thoughtTokens} = usage
+  const count = n => Number.isSafeInteger(n) && n >= 0
+  if (![inputTokens, outputTokens, totalTokens, cachedReadTokens].every(count)) return
+  const input = totalTokens - outputTokens
+  if (input !== inputTokens + cachedReadTokens && input !== inputTokens) return
+  const result = singleTurnUsage({num_turns:1,model,usage:{
+    input_tokens:input, output_tokens:outputTokens, total_tokens:totalTokens,
+    cache_read_tokens:usage.cachedReadTokens, thinking_tokens:thoughtTokens
+  }})
+  if (result && count(cachedWriteTokens)) result.cache_write_input_tokens = cachedWriteTokens
+  return result
+}
+
+function acpModel(session, model, effort) {
+  const selected = model || defaultGeminiModel()
+  if (!/^gemini-[\w.-]+$/.test(selected)) throw failure('model', '请将 AGY_MODEL 设置为 agy models 列出的 Gemini 模型。')
+  if (effort) return geminiFamily(selected) + '-' + effort
+  // Some ACP versions advertise only concrete family-effort combinations.
+  const available = session?.models?.availableModels?.map(m => m.modelId) || []
+  if (geminiFamily(selected) === selected && !available.includes(selected)) {
+    const current = session?.models?.currentModelId
+    if (current && geminiFamily(current) === selected) return current
+    if (available.includes(selected + '-high')) return selected + '-high'
+  }
+  return selected
+}
+
+export async function runGeminiChat({cwd, prompt, signal, onThread, onDelta, onEvent, onHealthProbe,
+  onProgress, onActivity, threadId, branchFrom, model, reasoningEffort, managedTimeout}) {
+  const directory = await realpath(cwd)
+  await onEvent('Gemini 正在启动项目对话')
+  signal.throwIfAborted()
+  const deadline = managedTimeout ? signal : AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)])
+  const client = startAcp(directory, deadline, classify)
+  let submitted = false
+  try {
+    onHealthProbe?.(client.connected)
+    const init = await client.request('initialize', {
+      protocolVersion:1, clientInfo:{name:'alaya',title:'Alaya',version:VERSION}, clientCapabilities:{}
+    })
+    const options = {cwd:directory,mcpServers:[]}
+    let session
+    if (branchFrom) {
+      if (!init?.agentCapabilities?.sessionCapabilities?.fork) throw failure('unavailable','当前 Antigravity CLI 不支持创建会话分支，请升级后重试。')
+      const {threadId:source,turnId} = branchFrom
+      if (turnId) {
+        // Versions with whole-session fork but no AIR support can silently
+        // copy later messages. Do not send a prompt to an ambiguous branch.
+        const version = String(init.agentInfo?.version).replace(/^v/, '')
+        if (!isVersion(version) || compareVersions(version,'1.5.28') < 0) {
+          throw failure('unavailable','指定回合分支需要 Antigravity CLI 1.5.28 或更高版本。')
+        }
+        options._meta = {jetbrains:{air:{fork:{version:1,messageId:turnId}}}}
+      }
+      session = await client.request('session/fork',{...options,sessionId:source})
+      if (session?.sessionId === source) throw failure('protocol','Gemini 未创建独立分支，未提交消息。')
+    } else if (threadId) {
+      try { session = await client.request('session/resume',{...options,sessionId:threadId}) }
+      catch (error) {
+        // Only a missing session before submission can safely be rebuilt.
+        if (error.rpcCode === -32002) error.missingConversation = true
+        throw error
+      }
+      if (session?.sessionId && session.sessionId !== threadId) throw failure('protocol','Gemini 返回了不同的会话，未提交消息。')
+    } else session = await client.request('session/new',options)
+    const sessionId = branchFrom ? session?.sessionId : session?.sessionId ?? threadId
+    if (typeof sessionId !== 'string' || !sessionId || sessionId !== sessionId.trim()) throw failure('protocol','Gemini 未返回有效会话，未提交消息。')
+    const modelId = acpModel(session, model, reasoningEffort)
+    if (session?.models?.currentModelId !== modelId) await client.request('session/set_model',{sessionId,modelId})
+    if (session?.modes?.currentModeId !== 'plan') await client.request('session/set_mode',{sessionId,modeId:'plan'})
+    deadline.throwIfAborted()
+    await onThread(sessionId)
+    deadline.throwIfAborted()
+    let text = '', turnId
+    const instruction = '仅根据对话内容直接文字回复。不要调用工具、访问文件或执行命令。\n\n' + prompt
+    submitted = true
+    const result = await client.request('session/prompt',{sessionId,prompt:[{type:'text',text:instruction}]},async update => {
+      onProgress?.({type:'pulse'})
+      if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return
+      const chunk = update.content.text
+      if (typeof chunk !== 'string' || !chunk) return
+      if (typeof update.messageId === 'string' && update.messageId.trim()) turnId = update.messageId
+      text += chunk
+      onActivity?.()
+      if (onDelta) await onDelta(chunk)
+    })
+    deadline.throwIfAborted()
+    if (result?.stopReason !== 'end_turn') throw failure('execution','Gemini 对话已中断，请核对本轮回复。')
+    if (!text.trim()) throw failure('empty','Gemini 未返回文字回复。',{emptyResponse:true})
+    const modelUsage = acpUsage(result.usage, modelId)
+    return {text:text.trim(),threadId:sessionId,turnId,...(modelUsage ? {modelUsage} : {})}
+  } catch (error) {
+    signal.throwIfAborted()
+    if (deadline.aborted) throw failure('timeout','Gemini 项目对话超过 30 分钟。')
+    if (submitted) error.unconfirmedTurn = true
+    throw error
+  } finally {
+    await client.close()
+    onHealthProbe?.(null)
+  }
+}
+
 // agy can report SUCCESS after refusing an interactive tool in print mode.
 // Probe before sending a turn so older CLIs need no replay. Never search
 // shared logs: another concurrent employee may have hit a different error.
@@ -99,7 +208,8 @@ export async function runGemini(options) {
   const binary = antigravityBinary()
   const supported = await capabilities(binary)
   options.signal.throwIfAborted()
-  const settings = options.geminiSettings
+  const settings = options.explorationWorkspace ?
+    geminiExplorationSettings(await realpath(options.cwd),options.geminiSettings) : options.geminiSettings
   if (settings !== undefined && !supported?.settings) {
     if (probe?.binary === binary) probe = undefined
     throw failure('unavailable', '未能确认 Antigravity CLI 支持 --settings 会话权限，已阻止启动。请检查 agy 安装并更新 CLI 后重试。')
@@ -122,7 +232,7 @@ export async function runGemini(options) {
       }
     }
     options.signal.throwIfAborted()
-    return await runTurn(options, binary, supported?.logFile && dir && join(dir, 'cli.log'), settingsFile)
+    return await runTurn({...options,geminiSettings:settings}, binary, supported?.logFile && dir && join(dir, 'cli.log'), settingsFile)
   } finally {
     if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
   }

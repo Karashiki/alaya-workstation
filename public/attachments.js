@@ -7,6 +7,8 @@ const attachments = (() => {
   const get=id=>drafts.get(id) || [];
   const limit=32;
   const maxSize=12*1024*1024;
+  const isText=file=>file.kind?['text','html'].includes(file.kind):
+    /\.(md|txt|csv|tsv|json|js|ts|css|yml|yaml|xml|py|cs|toml|ini|log|html?)$/i.test(file.name);
   const sizeLabel=n=>n<1024?n+' B':n<1024*1024?Math.ceil(n/1024)+' KiB':(n/1024/1024).toFixed(1)+' MiB';
 
   function picker(id,locked='') {
@@ -54,7 +56,7 @@ const attachments = (() => {
     for(const file of files) {
       if(next.length+linked>=limit) { issue='每条消息最多可附 32 个文件，含引用文件。'; break; }
       if(file.size>maxSize) { issue=`「${file.name}」超过 12 MiB，未添加。`; continue; }
-      if(worker && !canEditProject(worker) && (file.size>64000 || !/\.(md|txt|csv|tsv|json|js|ts|css|yml|yaml|xml|py|cs|toml|ini|log|html?)$/i.test(file.name))) {
+      if(worker && !canEditProject(worker) && (file.size>64000 || !isText(file))) {
         issue=workerDriver(worker)+' 工位仅支持每份 64 KB 以内的文本附件。图片或文档可交给 Codex 或在会议室上传。';
         continue;
       }
@@ -112,7 +114,7 @@ const attachments = (() => {
     ev.preventDefault();
     add(ev.target.form,ev.clipboardData.files);
   });
-  const zone='.chat-column, .room-session, .room-start';
+  const zone='.chat-column, .room-session, .room-start, .topic-center';
   const reset=()=>$('.file-drag')?.classList.remove('file-drag');
   function drag(ev) {
     const transfer=ev.dataTransfer;
@@ -138,5 +140,5 @@ const attachments = (() => {
     if(!ev.target.closest?.(zone)?.contains(ev.relatedTarget)) reset();
   });
   document.addEventListener('dragend',reset);
-  return {get,picker,tray,remove,move,clear,click,upload};
+  return {get,picker,tray,remove,move,clear,click,upload,isText};
 })();

@@ -351,7 +351,9 @@ test('最新 Git 标签、最新 Release 和可安装版本相互独立，不能
 });
 
 test('有更新的 Git 标签时，也不允许重复安装本机版本或借此降级',async t=>{
-  const {mock,act}=installation(t);
+  const {mock,act,configure}=installation(t);
+  // The stable channel intentionally omits the current release on preview builds.
+  if(VERSION.includes('-')) await configure({channel:'preview'});
   mock.tags=[{name:'v2.3.0'}];
   for(const version of [VERSION,'0.1.0']) {
     mock.feed=[release(version)];

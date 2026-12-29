@@ -9,7 +9,7 @@ function byId(key,id) {
   return indexes.get(rows).get(id);
 }
 const e = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const tabs = {meetings:['任务','TASKS'],workers:['团队','TEAM'],tasks:['历史记录','HISTORY'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES'],tools:['项目工具','PROJECT TOOLS']};
+const tabs = {home:['项目对话','PROJECT'],meetings:['协作任务','TASKS'],workers:['团队','TEAM'],tasks:['历史记录','HISTORY'],art:['美术工坊','ART STUDIO'],delivery:['交付台','DELIVERIES'],tools:['项目工具','PROJECT TOOLS']};
 const statusText = {stopping:'正在停止',replaced:'已替换',paused:'已暂停',assisting:'等待协作',planning:'协调分工',working:'员工执行中',clarify:'等你回复',queued:'排队中',running:'进行中',waiting:'待确认',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',drafting:'正在拆单',draft:'待派发',review:'待验收',pending:'待审批',approved:'已批准',rejected:'已拒绝',reviewing:'联审中',ready:'待定稿',dispatched:'已派发',idle:'空闲',waiting_approval:'待审批',done:'已完成'};
 const activeRun = r => r && ['queued','running','waiting','waiting_approval'].includes(r.status);
 const failedRun = r => r && !r.superseded && ['interrupted','cancelled','failed'].includes(r.status);
@@ -50,7 +50,7 @@ for(const key of Object.keys(sessionStorage)) {
   } catch { /* The original stays available if browser storage is full. */ }
 }
 let projectId = sessionStorage.getItem('alaya.project') || '';
-let tab = Object.hasOwn(tabs,sessionStorage.getItem('alaya.tab')) ? sessionStorage.getItem('alaya.tab') : 'meetings';
+let tab = Object.hasOwn(tabs,sessionStorage.getItem('alaya.tab')) ? sessionStorage.getItem('alaya.tab') : 'home';
 if(tab==='tasks') tab='meetings';
 let workerId = '', taskId = '', meetingId = '';
 let linkedTaskId = new URL(location.href).searchParams.get('task');
@@ -126,6 +126,7 @@ function nav() {
   $('#nav').innerHTML=Object.entries(tabs).filter(([key])=>key!=='tasks').map(([key,[name]])=>`<button data-action="tab" data-id="${key}" class="${key===tab?'current':''}" ${key===tab?'aria-current="page"':''}>${e(name)}${key==='meetings' && pending?pendingTaskDot:''}</button>`).join('');
 }
 function assignDefaults() {
+  if(tab==='home' && !data.capabilities?.topics) tab='meetings';
   if(!list('projects').length) {
     projectId=workerId=taskId=meetingId='';
     linkedMeetingId=linkedTaskId=null;
@@ -158,6 +159,13 @@ function assignDefaults() {
     if(target){tab='meetings';meetingId=target;sessionStorage.setItem('alaya.meeting.'+projectId,target);sessionStorage.setItem('alaya.tab',tab)}
   }
   if (!byId('projects',projectId)) projectId=list('projects')[0]?.id || '';
+  if(!sessionStorage.getItem('alaya.tab') && projectId && !byId('projects',projectId)?.mainTopicId) tab='meetings';
+  if(tab==='meetings' && selected('meetings',meetingId)?.mode==='topic') {
+    sessionStorage.setItem('alaya.topic.'+projectId,meetingId);
+    tab='home';sessionStorage.setItem('alaya.tab',tab);
+    meetingId='';
+    sessionStorage.removeItem('alaya.meeting.'+projectId);
+  }
   if (!selected('workers',workerId)) workerId=selected('workers',sessionStorage.getItem('alaya.worker.'+projectId))?.id || workers()[0]?.id || '';
   if (tab!=='tasks' && !selected('tasks',taskId)) taskId=selected('tasks',sessionStorage.getItem('alaya.task.'+projectId))?.id || sortRecent(projectRows('tasks'))[0]?.id || '';
   if(oldItem(meetingId)?.projectId===projectId) meetingId=oldItem(meetingId).id;
@@ -220,11 +228,12 @@ function draw() {
   const heading=`<header class="topline"><div><div class="eyebrow">${e(english)}</div><h1>${e(label)}</h1></div><div class="actions">${pending?button('project-rules','待审规范 · '+pending):''}${syncUI.readOnly()?'':topActions}</div></header>${alert}`;
   if(!threaded) roomThread.reset();
   if(!desk) conversations.reset();
-  if(threaded) roomThread.render(room,heading);
+  if(projectId && tab==='home') topicUI.render();
+  else if(threaded) roomThread.render(room,heading);
   else if(desk) conversations.render(desk,heading);
   else {
-    const body = !projectId ? `<section class="paper first-project">${largeEmpty('创建你的第一个项目','创建本地项目和首位项目经理，或通过 GitHub 私有仓库接入已有项目。','<div class="actions">'+button('project-new','新建项目','','primary')+button('sync-join','接入已有项目','','')+'</div>')}</section>` : ({workers:workersView,tasks:taskHistoryView,meetings:meetingsView,art:library.view,delivery:library.view,tools:projectTools.view})[tab]();
-    $('#workspace').innerHTML=heading+body;
+    const body = !projectId ? topicUI.welcome() : ({workers:workersView,tasks:taskHistoryView,meetings:meetingsView,art:library.view,delivery:library.view,tools:projectTools.view})[tab]();
+    $('#workspace').innerHTML=(projectId?heading:'')+body;
   }
   $('#workspace').setAttribute('aria-busy','false');
   const stream = $('.messages');
@@ -351,7 +360,7 @@ function runFeedback(run,visibleText='') {
 function runActivity(run) {
   if(!data.capabilities?.runtimePolicy || !run || !['running','waiting'].includes(runStatus(run)) ||
     !run.monitorState && !run.timeoutMinutes) return '';
-  const states={working:'正常工作',long:'长耗时操作',approval:'等待审批',loop:'疑似循环',idle:'疑似停滞',stopping:'正在停止'};
+  const states={working:'运行正常',long:'长耗时操作',approval:'等待审批',loop:'疑似循环',idle:'疑似停滞',stopping:'正在停止'};
   const state=run.monitorState || 'working';
   const idle=run.idleSince || state==='loop' || state==='stopping';
   const stamp=timeOf(run.lastProgressAt || run.lastActivityAt || run.startedAt);
@@ -410,7 +419,8 @@ function approvalCard(a) {
   if(a.kind==='art') { title='美术申请'; accept='批准并发往美术工坊'; }
   if(a.kind==='computer-use') {
     title='电脑操作授权';
-    accept=byId('runs',a.runId)?.taskId?'允许本任务操作电脑':'允许本轮操作电脑';
+    const run=byId('runs',a.runId);
+    accept=run?.taskId&&!run.topicRun?'允许本任务操作电脑':'允许本轮操作电脑';
   }
   return `<div class="approval"><div class="line"><strong>${title}</strong>${badge(a.status)}</div><p class="copy">${e(a.description)}</p>${a.status==='pending'?`<div class="actions">${button('approve',accept,a.id,'small primary')}${button('reject','拒绝',a.id)}</div>`:''}</div>`;
 }
@@ -755,6 +765,8 @@ async function copyFileReference(id,el) {
   say(live?'已复制文件路径':'已复制快照链接');
 }
 async function clickAction(action,id,el) {
+  if(action==='work-undo'||action==='work-correct'||action==='work-refresh') return workUI.open(action,id,el);
+  if(action.startsWith('topic-')) return topicUI.click(action,id,el);
   if(action.startsWith('tools-')) return projectTools.click(action,id);
   if(action==='reference-image') return library.previewImage(id);
   if(action==='reference-remove') {
@@ -1116,6 +1128,8 @@ async function submitForm(el) {
   const fd=new FormData(el);
   const text=key=>String(fd.get(key)||'').trim();
   const id=el.dataset.id, type=el.dataset.form;
+  if(type==='work-confirm') return workUI.confirm(el,fd);
+  if(type.startsWith('topic-')) return topicUI.submit(el,fd);
   if(type.startsWith('tree-')) return taskTree.submit(el,fd);
   if(type.startsWith('update-')) return updatesUI.submit(el,fd);
   if(type.startsWith('sync-')) return syncUI.submit(el,fd);
@@ -1399,7 +1413,7 @@ function roomTransferDialog(id) {
 }
 function taskTarget(t) {
   if(t?.workflow==='direct') return t.convertedRoomId||t.meetingId||'desk-'+t.id;
-  return t?.workflow==='meeting'?t.roomId:null;
+  return ['meeting','topic'].includes(t?.workflow)?t.roomId:null;
 }
 function oldItem(id) {
   if(!id) return;
@@ -1414,7 +1428,7 @@ function oldItem(id) {
   }
 }
 function taskEntries() {
-  const all=projectRows('meetings').map(m=>{
+  const all=projectRows('meetings').filter(m=>m.mode!=='topic').map(m=>{
     const count=executionMembers(m)?.length;
     const origin=m.parentId?'原协作 · ':!m.memberIds?'原会议 · ':count===1?'单人 · ':count+' 人 · ';
     const signal=m.mode==='collaboration'?roomMonitor(m):null;
@@ -1563,9 +1577,11 @@ function roomStep(m,r,history=false) {
     const retry=failedRun(r) && m.status==='failed' && m.activeRunIds?.includes(r.id) && r.roomRevision===m.revision;
     const issue=runFeedback(r) || (retry?`<p class="copy">${e(r.error || '')}</p>`:'');
     const waiting=!history && ['waiting','waiting_approval'].includes(r.status);
+    const object=m.topicHandoff&&r.undoable&&data.capabilities?.workUndo&&(activeRun(r)||r.undone)?workUI.target(r):'';
     return `<div class="room-step" data-run="${e(r.id)}"><div class="line"><strong>${e(label)}${r.shared?' · 共享工程':''}</strong><div class="actions">${status}${transfer}</div></div>
+      ${object}
       ${r.status==='queued' && r.queueReason?'<small>'+e(r.queueReason)+'</small>':''}
-      ${r.displayPrompt?`<p class="room-step-title">${e(r.displayPrompt)}</p>`:''}
+      ${r.displayPrompt&&(!object||r.workTarget!==r.displayPrompt)?`<p class="room-step-title">${e(r.displayPrompt)}</p>`:''}
       ${waiting?list('approvals').filter(a=>a.runId===r.id && a.status==='pending').map(approvalCard).join(''):''}
       ${runActivity(r)}${runTimingDetails(r)}${issue}${retry && !history?button('run-retry','重试此步骤',r.id):''}</div>`;
 }
@@ -1589,7 +1605,7 @@ function workflowLink(a) {
 }
 function fileCard(a) {
   const cover=a.kind==='image'?`<img class="file-cover" src="${e(fileUrl(a.id))}" alt="" loading="lazy">`:`<div class="file-type">${e((a.name.split('.').pop() || a.kind).slice(0,12).toUpperCase())}</div>`;
-  const action=workflowLink(a) || (a.deleted?'<span class="badge">删除前快照</span>':a.adopted?'<span class="badge active">已采纳</span>':button('file-adopt','采纳与交接',a.id,'small quiet'));
+  const action=a.preview?'<span class="badge">对话预览图</span>':workflowLink(a) || (a.deleted?'<span class="badge">删除前快照</span>':a.adopted?'<span class="badge active">已采纳</span>':button('file-adopt','采纳与交接',a.id,'small quiet'));
   return `<article class="file-card">${cover}<h3 class="filename">${e(fileName(a))}</h3><small>${a.shared?'共享工程 · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}</small><div class="actions">${button('file','预览',a.id)}${fileReference(a)}${action}</div></article>`;
 }
 async function downloadWorkspace(id,el) {
@@ -1621,6 +1637,7 @@ function openFile(a) {
   else if(a.kind==='video' || a.kind==='audio') preview=`<${a.kind} class="preview" controls src="${url}"></${a.kind}>`;
   else if(['html','text'].includes(a.kind)) preview=`<iframe title="${e(a.name)}" class="preview" sandbox src="${url}"></iframe>`;
   else preview='<p class="empty">此文件可下载至本机查看。</p>';
+  if(a.preview) return modal(fileName(a),`${preview}<p class="metadata">对话预览图 · 未写入工程</p><div class="section actions">${fileReference(a)}<a class="link-button small" href="${url}?download=1" download>下载原图</a></div>`);
   const action=workflowLink(a) || (a.deleted?'':button('file-adopt',a.adopted?'转交员工':'采纳与交接',a.id));
   modal(fileName(a),`${preview}<p class="metadata">${a.shared?e(artifactPath(a))+' · ':''}${e(employeeLabel(byId('workers',a.workerId)))} · ${e(timeOf(a.createdAt))}${a.adopted?' · 已采纳':''}</p><div class="section actions">${fileReference(a)}<a class="link-button small" href="${url}?download=1" download>下载文件</a>${action}${button('file-restore','恢复这个版本',a.id)}</div>`);
 }

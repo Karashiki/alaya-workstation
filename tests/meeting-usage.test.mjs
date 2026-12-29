@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { measureMeeting, usageCsv } from '../meeting-usage.mjs';
+import { measureMeeting, topicUsageHistory, usageCsv } from '../meeting-usage.mjs';
 
 const start=Date.parse('2026-12-18T02:20:00Z');
 const time=seconds=>new Date(start+1000*seconds).toISOString();
@@ -40,6 +40,159 @@ async function logs(t) {
   return {input,session};
 }
 const csvRows=report=>usageCsv(report).trim().split('\r\n').map(line=>line.slice(1,-1).split('","'));
+
+test('话题对话按独立讨论目录和原生线程归属，分支不重复统计相同文本的历史或其他话题响应',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(first,{projectChat:true,codexThreadId:'main',prompt:'$test',displayPrompt:'$test'});
+  Object.assign(input.room,{mode:'topic',status:'idle',runIds:[],threads:{}});
+  const branch={...input.room,id:'branch',runIds:['first','second']};
+  input.runs.push({...first,roomId:'branch',id:'second',codexThreadId:'fork'});
+  input.discussionRoot=join(tmpdir(),'mock-discussion');
+  const cwd=join(input.discussionRoot,'project','worker');
+  const records=(id,second)=>[event(second,'task_started',id),user(second+1,'本轮用户发给你的消息\n＄test'),
+    response(second+2,id,id,'response-'+id),event(second+3,'task_complete',id)];
+  const inherited=records('main',1);
+  await session('main',0,inherited,{cwd});
+  await session('fork',4,[...inherited,...records('fork',5)],{cwd,forked_from_id:'main'});
+  await session('unrelated',0,records('unrelated',1),{cwd});
+  const main=await measureMeeting(input);
+  const child=await measureMeeting({...input,room:branch});
+  assert.deepEqual(main.runs.map(r=>r.id),['first']);
+  assert.deepEqual(child.runs.map(r=>r.id),['second']);
+  assert.equal(main.totals.usage.total_tokens,120);
+  assert.equal(child.totals.usage.total_tokens,120);
+  assert.equal(child.totals.newForks,1);
+  assert.equal(child.audit.inherited,1);
+  assert.deepEqual(main.warnings,[]);
+  assert.deepEqual(child.warnings,[]);
+  assert.doesNotMatch(JSON.stringify(child)+usageCsv(child),/\$test|＄test|mock-discussion/);
+});
+
+test('跨天续接分离前的会话，只查原会话文件中当前话题新发起的回合',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(input.room,{mode:'topic',status:'idle',runIds:['old','first']});
+  const day=86400;
+  Object.assign(first,{codexThreadId:'main',displayPrompt:first.prompt,startedAt:time(day),endedAt:time(day+9)});
+  input.now=start+day*1000+60000;
+  input.threadStarts=new Map([['main',time(0)]]);
+  const records=(id,s)=>[event(s,'task_started',id),user(s+1,first.prompt),
+    response(s+2,'main',id,'response-'+id),event(s+3,'task_complete',id)];
+  await session('main',0,[...records('old',1),...records('current',day+1)]);
+  const report=await measureMeeting(input);
+  assert.equal(report.totals.usage.total_tokens,120);
+  assert.deepEqual(report.runs[0].turnIds,['current']);
+  assert.deepEqual(report.warnings,[]);
+});
+
+test('只读回合按实际共享、个人和探索工作区计量，旧讨论目录不重复计费',async t=>{
+  for(const scope of ['shared','personal','exploration']) {
+    const {input,session}=await logs(t);
+    const [first]=input.runs;
+    const exploration=scope==='exploration';
+    Object.assign(input.room,{mode:'topic',status:'idle',exploration});
+    input.project.workspace=join(tmpdir(),'mock-project');
+    input.discussionRoot=join(tmpdir(),'mock-discussion');
+    input.explorationRoot=join(tmpdir(),'mock-explorations');
+    Object.assign(first,{topicRun:true,projectChat:true,shared:false,readWorkspace:scope,codexThreadId:'native',
+      displayPrompt:first.prompt,exploration,...(exploration?{sandboxId:'a'}:{})});
+    const records=id=>[event(3,'task_started',id),user(4,first.prompt),response(5,'native',id,id),event(6,'task_complete',id)];
+    const paths={
+      shared:join(input.project.workspace,'Shared','Workspace'),
+      personal:join(input.workers[0].workspace,'Workspace'),
+      exploration:join(input.explorationRoot,'project','a','Workspace'),
+      discussion:join(input.discussionRoot,'project','worker')
+    };
+    let n=0;
+    for(const [key,cwd] of Object.entries(paths)) await session('native',n++,records(key),{cwd});
+    const report=await measureMeeting(input);
+    assert.equal(report.totals.usage.total_tokens,120);
+    assert.equal(report.runs[0].step,'只读');
+    assert.deepEqual(report.runs[0].turnIds,[scope]);
+    assert.deepEqual(report.warnings,[]);
+  }
+});
+
+test('同一 Codex 线程从旧讨论目录切换到共享只读再恢复写入，逐回合计量缓存',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(input.room,{mode:'topic',status:'idle'});
+  Object.assign(first,{topicRun:true,projectChat:true,shared:false,codexThreadId:'native',displayPrompt:first.prompt});
+  input.project.workspace=join(tmpdir(),'mock-project');
+  input.discussionRoot=join(tmpdir(),'mock-discussion');
+  input.runs.push({...first,id:'locked',readWorkspace:'shared',startedAt:time(10),endedAt:time(19)},
+    {...first,id:'unlocked',projectChat:false,shared:true,startedAt:time(20),endedAt:time(29)});
+  const records=input.runs.flatMap(({id},i)=>[event(10*i+1,'task_started',id),user(10*i+2,first.prompt),
+    response(10*i+3,'native',id,id),event(10*i+4,'task_complete',id)]);
+  await session('native',0,records,{cwd:join(input.discussionRoot,'project','worker')});
+  const report=await measureMeeting(input);
+  assert.equal(report.totals.threads,1);
+  assert.equal(report.totals.usage.total_tokens,360);
+  assert.equal(report.totals.usage.cached_input_tokens,210);
+  assert.deepEqual(report.runs.map(r=>r.turnIds),[['first'],['locked'],['unlocked']]);
+  assert.deepEqual(report.warnings,[]);
+});
+
+test('共享工程从隔离副本切到只读再恢复写入，只认可此线程和员工实际使用过的副本',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(input.room,{mode:'topic',status:'idle'});
+  Object.assign(first,{topicRun:true,projectChat:false,shared:true,isolated:true,codexThreadId:'native',displayPrompt:first.prompt});
+  input.project.workspace=join(tmpdir(),'mock-project');
+  input.runs.push({...first,id:'locked',projectChat:true,readWorkspace:'shared',isolated:false,shared:false,
+    startedAt:time(10),endedAt:time(19)},{...first,id:'next',startedAt:time(20),endedAt:time(29)});
+  const records=(key)=>input.runs.flatMap(({id},i)=>[event(10*i+1,'task_started',id),user(10*i+2,first.prompt),
+    response(10*i+3,'native',id,key+id),event(10*i+4,'task_complete',id)]);
+  await session('native',0,records('own'),{cwd:join(input.project.workspace,'Shared','Run-first')});
+  await session('native',1,records('other'),{cwd:join(input.project.workspace,'Shared','Run-other')});
+  const report=await measureMeeting(input);
+  assert.equal(report.totals.usage.total_tokens,360);
+  assert.deepEqual(report.runs.map(r=>r.turnIds),[['first'],['locked'],['next']]);
+  assert.deepEqual(report.warnings,[]);
+});
+
+test('拆分只继承原线程已用过的工作目录，拒绝其他项目、员工、线程及未来回合的路径',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(input.room,{mode:'topic',status:'idle',exploration:true});
+  Object.assign(first,{topicRun:true,projectChat:true,shared:false,readWorkspace:'exploration',codexThreadId:'native',
+    displayPrompt:first.prompt,exploration:true,sandboxId:'a',startedAt:time(10),endedAt:time(19)});
+  input.project.workspace=join(tmpdir(),'mock-project');
+  input.explorationRoot=join(tmpdir(),'mock-explorations');
+  input.workers.push({...input.workers[0],id:'other'});
+  const origin={id:'original',topicRun:true,projectId:'project',workerId:'worker',roomId:'parent',engine:'codex',
+    startedAt:time(0),endedAt:time(9),shared:true,codexThreadId:'native'};
+  const records=(s,id)=>[event(s,'task_started',id),user(s+1,first.prompt),
+    response(s+2,'native',id,id),event(s+3,'task_complete',id)];
+  await session('native',0,[...records(1,'original'),...records(11,'current')],{cwd:join(input.project.workspace,'Shared','Workspace')});
+  const read=prior=>measureMeeting({...input,...topicUsageHistory(input,[prior,first])});
+  for(const invalid of [{projectId:'foreign'},{workerId:'other'},{codexThreadId:'fork'},{startedAt:time(25)}])
+    assert.equal((await read({...origin,...invalid})).totals.usage.total_tokens,null);
+  const report=await read(origin);
+  assert.deepEqual(report.runs.map(r=>r.id),['first']);
+  assert.deepEqual(report.runs[0].turnIds,['current']);
+  assert.equal(report.totals.usage.total_tokens,120);
+  assert.deepEqual(report.warnings,[]);
+});
+
+test('探索执行按房间专属目录和线程计量，排除工位目录及其他探索目录，拒绝错配的目录标记',async t=>{
+  const {input,session}=await logs(t);
+  const [first]=input.runs;
+  Object.assign(input.room,{mode:'topic',status:'idle',exploration:true});
+  Object.assign(first,{codexThreadId:'trial',displayPrompt:first.prompt,sandboxId:'a',exploration:true});
+  input.explorationRoot=join(tmpdir(),'mock-explorations');
+  const records=id=>[event(3,'task_started',id),user(4,first.prompt),response(5,'trial',id,id),event(6,'task_complete',id)];
+  await session('trial',0,records('other'),{cwd:join(input.explorationRoot,'project','b','Workspace')});
+  await session('trial',1,records('worker'));
+  await session('trial',2,records('current'),{cwd:join(input.explorationRoot,'project','a','Workspace')});
+  const report=await measureMeeting(input);
+  assert.equal(report.totals.usage.total_tokens,120);
+  assert.deepEqual(report.runs[0].turnIds,['current']);
+  assert.deepEqual(report.warnings,[]);
+  first.sandboxId='b';
+  assert.equal((await measureMeeting(input)).totals.usage.total_tokens,null);
+});
 
 test('工程执行按原 Shared/Workspace 目录和会议线程统计，忽略同一员工个人工位的日志',async t=>{
   const {input,session}=await logs(t);

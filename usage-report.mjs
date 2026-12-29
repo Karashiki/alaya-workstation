@@ -103,10 +103,13 @@ export function analyzeUsage(raw) {
       (retries.length?'共重试 '+retries.length+' 次'+(retryTotal!=null?'，消耗 '+number(retryTotal)+' Token，已计入总量。':'。'):''));
   }
   const coverage=totals.covered+' / '+totals.count;
-  if(!totals.covered) summary.push('没有可核验的用量。请检查本机是否保留了对应会话日志，或引擎是否提供了用量数据。');
+  const topic=raw.mode==='topic';
+  if(topic && !steps.length) summary.push('本话题还没有发起过对话或执行。继承的历史用量已归入原话题。');
+  else if(!totals.covered) summary.push('没有可核验的用量。请检查本机是否保留了对应会话日志，或引擎是否提供了用量数据。');
   else if(totals.covered<totals.count) summary.push('有 '+(totals.count-totals.covered)+' 次执行未取得用量，汇总只包含已记录的部分。');
   const scope=raw.scope+'失败、取消和重试按实际记录计入。输入含缓存，输出含推理。按来源或模型拆分时，同一次执行可出现在多行，执行次数不能跨行相加。Token 统计不能直接折算为费用。';
-  return {meetingId:raw.meetingId,title:raw.title,project:raw.project,status:raw.status==='completed'?'已验收':'待验收',
+  const status=topic?(raw.archived?'已归档':'空闲'):raw.status==='completed'?'已验收':'待验收';
+  return {meetingId:raw.meetingId,title:raw.title,project:raw.project,mode:raw.mode,status,
     created:stamp(Date.parse(raw.asOf)),start:stamp(start),end:stamp(end),duration,totals,coverage,
     workers,phases,models,sources,children,steps,forks,retries:retries.length,summary,warnings,scope,
     partial:totals.covered<totals.count || warnings.length>0};
@@ -122,7 +125,7 @@ export function usageMarkdown(report) {
   const lines=['# '+literal(report.title)+' · 用量分析报告','',
     literal(report.project)+' · '+report.status+' · '+(report.partial?'用量待核对':'用量已统计'),'',
     '统计区间为 '+report.start+' 至 '+report.end+'（上海时间），历时 '+report.duration+'，含等待。','',
-    '报告生成于 '+report.created+'（上海时间）。会议 ID 为 '+literal(report.meetingId)+'。','',
+    '报告生成于 '+report.created+'（上海时间）。'+(report.mode==='topic'?'话题':'会议')+' ID 为 '+literal(report.meetingId)+'。','',
     '## 用量概览','',
     '| 已统计 Token | 输入 | 缓存输入 | 缓存命中率 | 未缓存输入 | 输出 | 其中推理 | 未缓存输入＋输出 |',
     '|---:|---:|---:|---:|---:|---:|---:|---:|',

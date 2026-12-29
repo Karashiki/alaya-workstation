@@ -166,7 +166,9 @@ const roomThread=(()=>{
     const usage=['review','completed'].includes(m.status)?button('room-usage','生成用量报告',m.id,'small usage-trigger','aria-haspopup="dialog"'):'';
     const progress=m.status!=='completed' && !returnedToOwner(m) && !byId('projects',projectId)?.blockedReason
       ?button('room-progress','查看进度',m.id,'small','title="查询当前执行记录，不调用模型，也不会发送草稿"'):'';
-    return `<h2>${title}</h2><div class="actions room-tools">${progress}${usage}${deliveryButton(m.taskId)}${taskTree.archiveButton(m)}</div>`;
+    const source=m.sourceTopicId?button('topic-open','回到来源话题',m.sourceTopicId)+
+      (!syncUI.readOnly()&&['review','completed','clarify'].includes(m.status)?button('topic-result','带回结论',m.id):''):'';
+    return `<h2>${title}</h2><div class="actions room-tools">${source}${progress}${usage}${deliveryButton(m.taskId)}${taskTree.archiveButton(m)}</div>`;
   }
   function editTitle() {
     const m=view.m;
@@ -219,9 +221,10 @@ const roomThread=(()=>{
   function finalBlock(m) {
     if(view.end!==m.entries.length) return '';
     if(view.outgoing) return outgoingBubble(view.outgoing);
-    if(!['review','completed'].includes(m.status)) return '';
+    const work=view.work?.footer||'';
+    if(!['review','completed'].includes(m.status)) return work;
     return `<section class="room-delivery"><div class="line"><h3>${m.status==='completed'?'已验收交付':'待验收交付'}</h3>
-      <div class="actions">${roomLists.files(m,null,'final')}${m.status==='review'?button('room-accept','确认验收',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}</div></div></section>`;
+      <div class="actions">${roomLists.files(m,null,'final')}${m.status==='review'?button('room-accept','确认验收',m.id,'primary small',`data-revision="${e(m.revision)}"`):''}</div></div>${work}</section>`;
   }
   function messageText(entry) {
     // File buttons open the saved version. Strip local CLI links from assistant prose.
@@ -230,7 +233,8 @@ const roomThread=(()=>{
   }
   function message(m,entry,retry) {
     const name=speaker(entry);
-    const status=entry.superseded?'已替换':verdicts[entry.verdict];
+    const undone=entry.undone||(entry.runId&&runFor(entry.runId)?.undone);
+    const status=undone?'已撤销':entry.superseded?'已替换':verdicts[entry.verdict];
     const pending=entry.pending?`<div class="actions room-pending"><small role="status">已收到 · ${m.adjustmentId?'正在判断影响':'等待本轮结束或协调处理'}</small>
       ${retry?button('room-reassess','重新处理',m.id,'small',`data-revision="${e(m.revision)}" title="重新处理任务中待处理的追加要求"`):''}</div>`:'';
     const old=view.records.get(entry.id);
@@ -238,10 +242,12 @@ const roomThread=(()=>{
       .filter(a=>a?.projectId===projectId && a.kind==='image' && !a.deleted);
     const previews=images.length>1?'<div class="task-images">'+images.map(a=>
       '<button type="button" data-action="file" data-id="'+e(a.id)+'"><img loading="lazy" src="'+e(fileUrl(a.id))+'" alt="'+e(fileName(a))+'"></button>').join('')+'</div>':'';
-    const files=previews+roomLists.files(m,entry,'received')+roomLists.files(m,entry,'sent');
+    const work=entry.role==='worker'&&!undone?view.work?.buttons.get(entry.runId):'';
+    const files=previews+roomLists.files(m,entry,'received')+roomLists.files(m,entry,'sent')+(work||'');
     const title=name+(status?' · '+status:'');
+    const sourceContext=entry===m.entries[0] && entry.role==='user' ? m.sourceContext : undefined;
     if(old && old.text===entry.text && old.title===title && old.files===files && old.pending===pending &&
-       old.role===entry.role && old.createdAt===entry.createdAt) return old;
+       old.role===entry.role && old.createdAt===entry.createdAt && old.sourceContext===sourceContext) return old;
     const node=document.createElement('article');
     const content=messageText(entry), open=view.expanded.has(entry.id);
     const key='rt-message-'+entry.id;
@@ -250,12 +256,13 @@ const roomThread=(()=>{
     node.innerHTML=`<header><strong>${e(title)}</strong><time>${e(timeOf(entry.createdAt))}</time></header>
       <div class="rt-bubble">
         <p class="copy rt-text" id="${e(key)}"></p>
+        ${sourceContext?'<details><summary>来源话题的参考资料</summary><pre>'+e(sourceContext)+'</pre></details>':''}
         <div class="rt-actions">${button('rt-toggle',open?'收起':'展开全文',entry.id,'small rt-toggle',`hidden aria-expanded="${open}" aria-controls="${e(key)}"`)}${roomLists.textButton(entry,content)}${files}</div>
       </div>${pending}`;
     const body=node.querySelector('.rt-text');
     // Keep megabyte-scale pasted logs out of layout until expanded.
     body.textContent=open?content:content.slice(0,1600);
-    return {node,body,toggle:node.querySelector('.rt-toggle'),text:entry.text,content,files,pending,title,role:entry.role,createdAt:entry.createdAt};
+    return {node,body,toggle:node.querySelector('.rt-toggle'),text:entry.text,content,files,pending,title,role:entry.role,createdAt:entry.createdAt,sourceContext};
   }
   function measure() { chatWindow.measure([...view.records.values()]); }
   function reconcile() {
@@ -286,7 +293,12 @@ const roomThread=(()=>{
     const {stream}=view;
     const pin=fresh || atBottom();
     const outgoing=pendingRoomMessage(m);
-    const changed=view.m!==m || view.artifacts!==data.artifacts || outgoing!==view.outgoing;
+    const undo=m.topicHandoff&&data.capabilities?.workUndo&&!syncUI.readOnly();
+    const changed=view.m!==m || view.artifacts!==data.artifacts || outgoing!==view.outgoing ||
+      view.undo!==undo || (undo&&view.runs!==data.runs);
+    view.undo=undo;
+    view.runs=data.runs;
+    if(changed) view.work=undo?workUI.team(m):null;
     view.outgoing=outgoing;
     const point=!pin && changed && chatWindow.anchor(view);
     view.m=m;

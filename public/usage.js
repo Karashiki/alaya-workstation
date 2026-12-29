@@ -9,7 +9,7 @@ async function showMeetingUsage(id) {
     controller.abort();
     for(const url of urls) URL.revokeObjectURL(url);
   },{once:true});
-  modal('用量分析报告','<section class="usage-view" aria-busy="true" aria-live="polite"><p class="usage-message" role="status">正在核对本次会议的执行记录和模型用量…</p></section>');
+  modal('用量分析报告','<section class="usage-view" aria-busy="true" aria-live="polite"><p class="usage-message" role="status">正在核对执行记录和模型用量…</p></section>');
   const view=$('#dialog-body .usage-view');
   dialog.scrollTop=0;
   function download(name,text,mime,label) {
@@ -35,7 +35,7 @@ async function showMeetingUsage(id) {
     const {report:r,markdown,csv,childCsv,error}=await response.json();
     if(!response.ok) throw new Error(error || '生成报告失败，请重试。');
     if(!view.isConnected || !dialog.open) return;
-    const name=(r.title.replace(/[<>:"/\\|?*\u0000-\u001F]/g,'_').slice(0,70) || '会议')+'-'+id.slice(0,8);
+    const name=(r.title.replace(/[<>:"/\\|?*\u0000-\u001F]/g,'_').slice(0,70) || (r.mode==='topic'?'话题':'会议'))+'-'+id.slice(0,8);
     const t=r.totals,children=r.children || [];
     const groups=[['workers','按工位'],['phases','按环节'],['models','按模型']];
     if(r.sources?.length) groups.unshift(['sources','按来源']);

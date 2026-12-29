@@ -1,4 +1,57 @@
-import { win32 } from 'node:path'
+import { lstatSync, mkdtempSync, realpathSync, rmdirSync } from 'node:fs'
+import { lstat, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, win32 } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+// Windows sandbox setup grants access to the child process's temp directory.
+// Give each app-server a small, independent root before its first command.
+// The caller supplies an already sanitized environment, never process.env.
+export function createCodexTemp(environment) {
+  let name, root, owner
+  try {
+    const base = tmpdir()
+    if (!isAbsolute(base)) throw new Error('Invalid system temporary directory')
+    // Canonicalize short Windows paths such as ADMINI~1 before creating the leaf.
+    root = realpathSync.native(base)
+    name = mkdtempSync(join(root, 'alaya-codex-'))
+    owner = lstatSync(name, { bigint: true })
+    if (!owner.isDirectory() || owner.isSymbolicLink() || dirname(name) !== root ||
+        relative(name, realpathSync.native(name))) throw new Error('Unexpected temporary directory')
+  } catch (cause) {
+    throw new Error('无法创建 Codex 独立临时目录，请检查系统临时目录和可用磁盘空间。', { cause })
+  }
+  const env = { ...environment }
+  // On Windows Node passes only the first case-insensitive spelling.
+  for (const key of Object.keys(env)) if (/^(?:temp|tmp|tmpdir)$/i.test(key)) delete env[key]
+  env.TEMP = env.TMP = env.TMPDIR = name
+
+  function owned(info) {
+    return info.isDirectory() && !info.isSymbolicLink() && info.dev === owner.dev &&
+      info.ino === owner.ino && info.birthtimeNs === owner.birthtimeNs
+  }
+  // No process was started. Only remove the empty directory we just created.
+  function discardEmpty() {
+    try {
+      if (owned(lstatSync(name, { bigint: true })) && !relative(name, realpathSync.native(name))) rmdirSync(name)
+    } catch { /* Keep anything whose ownership changed. */ }
+  }
+  async function cleanup() {
+    // Recheck identity on every attempt. Never sweep other clients' folders
+    // or turn a locked temp file into a failed (and possibly repeated) turn.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        if (!owned(await lstat(name, { bigint: true })) || relative(name, await realpath(name))) return
+        await rm(name, { recursive: true })
+        return
+      } catch (error) {
+        if (attempt === 3 || !['EBUSY','EPERM','EACCES','ENOTEMPTY'].includes(error.code)) return
+        await delay(100 * (attempt + 1))
+      }
+    }
+  }
+  return { env, cleanup, discardEmpty }
+}
 
 export function isProvisioningFailure(text) {
   return /app runtime provisioning service is unavailable/i.test(String(text ?? ''))

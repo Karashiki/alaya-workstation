@@ -127,6 +127,7 @@ if(serve) {
     await click('official');
     assert.equal(await field.inputValue(),official);
     await field.fill(repo);
+    if(next.includes('-')) await page.locator('#update-root [name=channel]').selectOption('preview');
     assert.ok(await page.locator('[data-action=update-check]').isDisabled());
     await submit('configure');
     await click('check');

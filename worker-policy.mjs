@@ -7,13 +7,13 @@ import { directorySummary, toolPlan } from './gemini-tools.mjs';
 const profiles=new Set(['standard','development','testing']);
 const modes=new Set(['auto','strict','files']);
 const budgets=new Set(['auto','standard','long','fixed','smart-limit']);
-const simpleTest=/^(?:npm (?:test|run test)|node --test|dotnet test|pytest)$/;
+const simpleTest=new Set(['npm test','npm run test','node --test','dotnet test','pytest']);
 const simpleBuild=/^(?:npm run build|dotnet build)$/;
 const unity=/^(?:Unity(?:\.exe)?|"[A-Za-z]:\\[\w .\\-]+\\Unity\.exe") -batchmode(?: -quit)? -projectPath \. (?:-runTests -testPlatform (?:EditMode|PlayMode)(?: -testResults [\w-]+\.xml)?|-executeMethod [a-zA-Z_][\w.]*) (?:-logFile [\w-]+\.log)$/i;
 
 function trustedCommand(line,profile) {
   if(typeof line!=='string' || !line || line.length>400 || /[\r\n]|[.]{2}/.test(line)) return false;
-  if(simpleTest.test(line) || (profile==='development' && simpleBuild.test(line))) return true;
+  if(simpleTest.has(line) || (profile==='development' && simpleBuild.test(line))) return true;
   return unity.test(line) && (profile==='development' || / -runTests /i.test(line));
 }
 
@@ -73,6 +73,21 @@ const write=dir=>'write_file('+target(dir)+')';
 // directory listings, so additional arguments do not match a grant.
 const exact=line=>'command(regex:^'+line.replace(/[.*+?^$()|[\]\\]/g,'\\$&')+'$)';
 
+// Apply the same ceiling at dispatch, after user restrictions are merged.
+// A missing policy must never turn into a normal, file-enabled CLI turn.
+export function geminiExplorationSettings(cwd,settings) {
+  const rules=settings?.permissions;
+  if(!Array.isArray(rules?.allow) || !Array.isArray(rules?.ask) || !Array.isArray(rules?.deny))
+    throw Object.assign(new Error('探索执行缺少独立的 Gemini 权限设置。'),{code:'permission'});
+  const tests=new Set([...simpleTest].map(exact));
+  const allow=rules.allow.filter(v=>v===read(cwd) || v===write(cwd) || tests.has(v));
+  const deny=new Set([...rules.deny,write(path.join(cwd,'.inputs')),'mcp(*)','read_url(*)','execute_url(*)']);
+  if(!allow.some(v=>tests.has(v))) deny.add('command(*)');
+  return {enableTerminalSandbox:true,allowNonWorkspaceAccess:false,
+    toolPermission:settings.toolPermission==='strict'?'strict':'request-review',
+    permissions:{allow,ask:[...rules.ask],deny:[...deny]}};
+}
+
 export function geminiPolicy(store,worker,run,cwd,readOnly=false,supplements=[]) {
   const root=store.projectDir(worker.projectId);
   const permissions={allow:[],ask:[],deny:[]};
@@ -80,7 +95,7 @@ export function geminiPolicy(store,worker,run,cwd,readOnly=false,supplements=[])
   const {executionMode,allowedCommands,terminalSandbox}=workerPolicy('gemini',worker);
   // A scheduled run keeps the decision across follow-ups. Legacy runs never
   // opted out. Unscheduled routing decisions use the employee's current value.
-  const enableTerminalSandbox=run ? run.terminalSandbox!==false : terminalSandbox;
+  const enableTerminalSandbox=run ? !!run.sandboxId || run.terminalSandbox!==false : terminalSandbox;
   const settings={enableTerminalSandbox,allowNonWorkspaceAccess:false,toolPermission:'request-review',permissions};
   const plan=readOnly ? {contextOnly:true} : toolPlan(run,executionMode,supplements);
   if(plan.contextOnly) {
@@ -89,6 +104,15 @@ export function geminiPolicy(store,worker,run,cwd,readOnly=false,supplements=[])
   }
   if(run.workerId!==worker.id || run.projectId!==worker.projectId || path.relative(cwd,store.runDir(run))) {
     throw Object.assign(new Error('工作目录与本轮授权不一致。'),{code:'permission'});
+  }
+  if(run.sandboxId) {
+    if(run.sandboxId!==run.roomId || !run.exploration || run.shared || run.projectChat || run.isolated)
+      throw Object.assign(new Error('探索目录和当前话题不匹配。'),{code:'permission'});
+    const commands=plan.test && toolPlan(run,'auto',supplements).test ?
+      allowedCommands.filter(line=>simpleTest.has(line)) : [];
+    allow.push(read(cwd),write(cwd),...commands.map(exact));
+    deny.push(read(root),write(root));
+    return {settings:geminiExplorationSettings(cwd,settings),commands};
   }
   const relative=path.relative(cwd,root);
   const list=dir=>process.platform==='win32'?'Get-ChildItem -Force '+dir:'ls -la '+dir;
@@ -122,7 +146,7 @@ export function geminiPolicy(store,worker,run,cwd,readOnly=false,supplements=[])
     if(p.id!==worker.projectId && p.workspace) deny.push(read(p.workspace));
   }
   for(const line of allowedCommands) {
-    const isTest=simpleTest.test(line) || / -runTests /i.test(line);
+    const isTest=simpleTest.has(line) || / -runTests /i.test(line);
     if(isTest?plan.test:plan.build) commands.push(line);
   }
   allow.push(...commands.map(exact));

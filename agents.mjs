@@ -8,14 +8,15 @@ import { runProviderApi } from './provider-api.mjs'
 import { cliReady, runProviderCli } from './provider-cli.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { antigravityBinary, codexBinary, codexEnvironment, defaultDeepSeekModel, modelCatalog, normalizeModelSettings } from './models.mjs'
-import { runGemini } from './antigravity.mjs'
+import { runGemini, runGeminiChat } from './antigravity.mjs'
 import { VERSION } from './version.mjs'
+import { imageFormat } from './visual-inputs.mjs'
 import { withUserRestrictions } from './worker-policy.mjs'
 import { elapsed, firstTokenMs } from './run-timing.mjs'
 import { closeCodex } from './meeting-sessions.mjs'
 import { unityBuildTool } from './unity-tool.mjs'
 import { desktopApprovalPolicy, desktopRequest } from './computer-use.mjs'
-import { checkCodexRuntime, codexSandboxMode, codexSandboxStatus, isProvisioningFailure, runtimeUnavailable } from './codex-runtime.mjs'
+import { checkCodexRuntime, codexSandboxMode, codexSandboxStatus, createCodexTemp, isProvisioningFailure, runtimeUnavailable } from './codex-runtime.mjs'
 
 const noEvent = async () => {}
 const denyApproval = async () => false
@@ -47,11 +48,22 @@ export function agentAvailability() {
 
 // A process owns one subscribed thread. Between turns detach every
 // callback (including approvals) while retaining the subscription briefly.
-function startCodex(cwd, onMessage) {
-  const env = codexEnvironment()
-  const child = spawn(codexBinary(), ['app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0'], {
-    cwd, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe']
-  })
+function startCodex(cwd, onMessage, localTools, disableSearch) {
+  const args = ['app-server', '--listen', 'stdio://', '-c', 'thread_unload_delay_secs=0']
+  if (localTools) {
+    for (const name of ['apps','plugins','multi_agent','memories']) args.push('-c','features.'+name+'=false')
+    if (disableSearch) args.push('-c','web_search="disabled"')
+  }
+  const temp = createCodexTemp(codexEnvironment())
+  let child
+  try {
+    child = spawn(codexBinary(), args, {
+      cwd, windowsHide: true, env: temp.env, stdio: ['pipe', 'pipe', 'pipe']
+    })
+  } catch (error) {
+    temp.discardEmpty()
+    throw error
+  }
   const pending = new Map()
   const terminal = Promise.withResolvers()
   const exited = Promise.withResolvers()
@@ -72,8 +84,10 @@ function startCodex(cwd, onMessage) {
   }
   child.on('error', error => finish(new Error('Codex CLI 启动失败：' + error.message)))
   child.stdin.on('error', finish)
-  child.on('close', code => {
-    exited.resolve()
+  child.once('close', code => {
+    // A parked connection can serve more turns or die while idle. Only
+    // close releases its temp directory. stop() also awaits the cleanup.
+    exited.resolve(temp.cleanup())
     const hint = /home directory|CODEX_HOME/i.test(lastDiagnostic) ? '，请检查用户目录和 CODEX_HOME' : ''
     finish(new Error('Codex CLI 已退出（' + code + '）' + hint + '。'))
   })
@@ -184,14 +198,7 @@ function isInside(root, candidate) {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
 }
 
-function imageFormat(bytes) {
-  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'png'
-  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'jpg'
-  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'webp'
-  return null
-}
-
-async function existingImage(file, allowedDirectories) {
+async function existingImage(file, allowedDirectories, returnBytes = false) {
   const canonical = await realpath(file)
   if (!allowedDirectories.some(directory => isInside(directory, canonical))) throw new Error('图片路径超出本次交付目录。')
   const handle = await open(canonical, 'r')
@@ -201,10 +208,28 @@ async function existingImage(file, allowedDirectories) {
     const header = Buffer.alloc(12)
     await handle.read(header, 0, header.length, 0)
     if (!imageFormat(header)) throw new Error('输出文件不是有效的 PNG、JPEG 或 WebP 图片。')
-    return canonical
+    return returnBytes ? await handle.readFile() : canonical
   } finally {
     await handle.close()
   }
+}
+
+// Only accept the image-generation event of the current turn. Never treat
+// paths or Markdown emitted by the assistant as files the host should read.
+async function previewBytes(item, threadId) {
+  if (item.result) {
+    if (typeof item.result !== 'string') return
+    const data = item.result.replace(/^data:image\/(?:png|jpeg|webp);base64,/i, '')
+    if (data.length > 4 * Math.ceil(maxImageBytes / 3) || !/^[a-zA-Z0-9+/]+={0,2}$/.test(data)) return
+    const bytes = Buffer.from(data, 'base64')
+    if (bytes.length <= maxImageBytes && imageFormat(bytes)) return bytes
+    return
+  }
+  if (typeof item.savedPath !== 'string' || !path.isAbsolute(item.savedPath) || !/^[\w-]{1,160}$/.test(threadId)) return
+  const home = process.env.CODEX_HOME || path.join(homedir(), '.codex')
+  const root = path.join(await realpath(home), 'generated_images', threadId)
+  if (path.relative(root, path.dirname(item.savedPath)) || path.relative(root, await realpath(root))) return
+  return existingImage(item.savedPath, [root], true)
 }
 
 async function collectImage(item, cwd, requestedFile) {
@@ -252,14 +277,50 @@ async function rebuildPrompt(recoveryPrompt, signal) {
   return text
 }
 
+const missingThread = error => /(?:thread|rollout|session).*(?:not found|missing|does not exist)|no rollout found|unknown thread/i.test(error.message)
+function missingBranch(error) {
+  if (!Number.isInteger(error.rpcCode) || /permission|access denied|unauthori[sz]ed|forbidden/i.test(error.message)) return false
+  return error.rpcCode === -32601 || missingThread(error) ||
+    /(?:turn|checkpoint).*(?:not found|missing|does not exist)|no (?:such |matching )?turn|unknown (?:field .?last_?turn_?id|turn)|(?:fork|last_?turn_?id).*(?:unsupported|not supported)/i.test(error.message)
+}
+
 // Recovery belongs here, before any turn is submitted. Retrying a turn after an ambiguous
 // transport failure could repeat commands or generate a second image.
-async function acquireThread(client, threadId, options, {signal, onEvent, recoverFromTranscript, startThread, timing}) {
+async function acquireThread(client, threadId, options, {signal, onEvent, recoverFromTranscript, startThread, timing, branchFrom, recoverBranch, verifyBranch}) {
   signal.throwIfAborted()
+  // A user-selected branch is never a request to resume the parent or start
+  // over from a transcript. Older servers can silently ignore lastTurnId.
+  if (branchFrom) {
+    const {threadId:parent, turnId} = branchFrom
+    let session
+    try {
+      session = await client.request('thread/fork', {
+        ...options, threadId:parent, ...(turnId ? {lastTurnId:turnId} : {})
+      })
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!recoverBranch || !missingBranch(error)) throw error
+      return recoverBranch()
+    }
+    signal.throwIfAborted()
+    const fork = session?.thread
+    if (!fork?.id || typeof fork.id !== 'string' || fork.id.trim() !== fork.id || fork.id === parent ||
+        (fork.forkedFromId != null && fork.forkedFromId !== parent)) {
+      throw Object.assign(new Error('无法确认 Codex 已创建独立分支，未提交消息。请检查 CLI 版本和原会话。'),{code:'permission'})
+    }
+    verifyBranch?.(session)
+    if (turnId && (!Array.isArray(fork.turns) || fork.turns.at(-1)?.id !== turnId)) {
+      if (!recoverBranch) throw new Error('无法确认 Codex 已在所选位置创建独立分支，未提交消息。请检查 CLI 版本和原会话。')
+      await client.request('thread/unsubscribe', {threadId:fork.id}, 2000)
+      return recoverBranch(fork.id)
+    }
+    timing.sessionMode = 'fork'
+    timing.forkFrom = parent
+    return session
+  }
   if (!threadId) return startThread()
   const params = { ...options, threadId }
   const writerBusy = error => /already has an active writer/i.test(error.message)
-  const missingThread = error => /(?:thread|rollout|session).*(?:not found|missing|does not exist)|no rollout found|unknown thread/i.test(error.message)
   for (let attempt = 0; attempt <= writerBackoffMs.length; attempt++) {
     signal.throwIfAborted()
     try {
@@ -300,11 +361,11 @@ async function acquireThread(client, threadId, options, {signal, onEvent, recove
 
 // A resumed thread can remember the previous turn's overrides. Resolve inherited values
 // against the CLI configuration for this work directory before replacing those overrides.
-async function codexTurnSettings(client, directory, threadId, settings) {
+async function codexTurnSettings(client, directory, threadId, settings, loaded) {
   if (!settings || (!threadId && !settings.model && !settings.reasoningEffort)) return {}
   let { model, reasoningEffort } = settings
   if (model && reasoningEffort) return { model, effort: reasoningEffort }
-  const { config } = await client.request('config/read', { cwd: directory })
+  const config = loaded || (await client.request('config/read', { cwd: directory })).config
   model ||= config.model
   let option = model && modelCatalog().codex.find(m => m.id === model)
   if (!model || (!option && !reasoningEffort && !config.model_reasoning_effort)) {
@@ -338,7 +399,39 @@ function environmentFailure(item) {
   if(/(?:chrome|chromium|msedge|browserType\.launch|浏览器|DevToolsActivePort|DevTools endpoint).{0,80}(?:启动失败|启动超时|无法启动|超时|timed? ?out|timeout|failed to (?:start|launch)|doesn't exist|not found)|failed to launch (?:the )?browser/i.test(diagnostic)) return '浏览器启动';
 }
 
-async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, onSteer, readOnly, terminalSandbox, workerId, meetingSession, onHealthProbe, onActivity, onTiming, unityBuild }) {
+// Exploration has a single persistent workspace. A new, resumed or forked
+// thread must confirm its effective policy before it receives any input.
+function checkExplorationSession(session, directory) {
+  const policy = session?.sandbox
+  const same = p => typeof p === 'string' && path.isAbsolute(p) && !path.relative(directory,p)
+  const scoped = roots => Array.isArray(roots) && roots.every(same)
+  if (policy?.type !== 'workspaceWrite' || policy.networkAccess !== false ||
+      !scoped(policy.writableRoots) || policy.excludeTmpdirEnvVar === false || policy.excludeSlashTmp === false ||
+      (session.runtimeWorkspaceRoots != null && !scoped(session.runtimeWorkspaceRoots)) ||
+      (session.approvalPolicy != null && session.approvalPolicy !== 'never') ||
+      !same(session.cwd ?? session.thread?.cwd) || (session.thread?.cwd != null && !same(session.thread.cwd))) {
+    throw Object.assign(new Error('Codex 未确认仅允许写入当前探索目录，已停止提交。请检查终端沙箱和工作区配置。'),{code:'permission'})
+  }
+}
+
+// A handoff can change both permissions and the working directory. Check
+// the effective policy before publishing the new thread ID.
+function checkHandoffSession(session, directory, approvalPolicy) {
+  const policy = session?.sandbox
+  const same = p => typeof p === 'string' && path.isAbsolute(p) && !path.relative(directory,p)
+  const scoped = roots => Array.isArray(roots) && roots.every(same)
+  if (!same(session?.cwd) || (session.runtimeWorkspaceRoots != null && !scoped(session.runtimeWorkspaceRoots)) ||
+      (policy?.writableRoots != null && !scoped(policy.writableRoots))) {
+    throw Object.assign(new Error('Codex 未确认交接会话的工作目录，未提交消息。'),{code:'permission'})
+  }
+  const approved = session.approvalPolicy === 'never' || (approvalPolicy === desktopApprovalPolicy &&
+    Object.entries(desktopApprovalPolicy.granular).every(([key,value])=>session.approvalPolicy?.granular?.[key] === value))
+  if (policy?.type !== 'workspaceWrite' || policy.networkAccess !== false || !approved) {
+    throw Object.assign(new Error('Codex 未确认交接会话的工作区写入权限和审批策略，未提交消息。'),{code:'permission'})
+  }
+}
+
+async function runCodex({ threadId, branchFrom, handoff, explorationWorkspace, lockedDiscussion, attachmentRoot, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, onSteer, readOnly, terminalSandbox, workerId, meetingSession, onHealthProbe, onActivity, onTiming, unityBuild }) {
   const start = performance.now()
   const timing = { toolCount:0, toolMs:0 }
   const tools = new Map()
@@ -349,7 +442,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     attachments.length = 0
     for (const file of files) {
       if (!path.isAbsolute(file)) throw new Error('图像输入需要工位内的绝对路径。')
-      const staged = await existingImage(file, [path.join(directory, '.inputs')])
+      const staged = await existingImage(file, [attachmentRoot || path.join(directory, '.inputs')])
       attachments.push({ type: 'localImage', path: staged, detail: 'high' })
     }
   }
@@ -360,6 +453,8 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   completed.promise.catch(() => {})
   let imageItem, batchTimer, generatedCount=0
   const generatedHashes=new Set()
+  const previews=[]
+  let previewSize=0
   let activeTurn
   let acquiredId
   let streamedItem
@@ -368,11 +463,17 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   let lastFailure, packageCalls=0
   const warned=new Set()
   let notifications = Promise.resolve()
-  const {pool, roomId, topic, prefix, direct, history} = meetingSession || {}
+  const restricted = explorationWorkspace || lockedDiscussion
+  const compact = meetingSession?.compactTools === true
+  // Keep native tools and skills stable when only the write policy changes.
+  // Plugin and MCP processes may have independent filesystem permissions.
+  const localTools = restricted || compact || (meetingSession?.isTopic && meetingSession.externalTools !== true)
+  if (restricted && threadId) await meetingSession?.pool?.releaseThread?.(threadId)
+  const {pool, roomId, topic, prefix, direct, history} = restricted ? {} : meetingSession || {}
   const sandbox = codexSandboxMode(readOnly, terminalSandbox)
   const canBuild = !readOnly && !art && typeof unityBuild === 'function'
-  const canUseDesktop = !readOnly && !art && typeof approveComputerUse === 'function'
-  const key = JSON.stringify([roomId, topic, workerId, directory, sandbox, unattended, settings, codexBinary(), process.env.CODEX_HOME, canBuild, canUseDesktop])
+  const canUseDesktop = !localTools && !readOnly && !art && typeof approveComputerUse === 'function'
+  const key = JSON.stringify([roomId, topic, workerId, directory, sandbox, unattended, settings, codexBinary(), process.env.CODEX_HOME, canBuild, canUseDesktop, !!localTools])
   const warm = threadId && pool ? await pool.take(threadId, key, timing) : undefined
   timing.warm = Boolean(warm)
   if (warm) timing.sessionMode = 'warm'
@@ -557,6 +658,21 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
         }
         if (item.type === 'agentMessage' && item.text) messages.set(item.id, { text: item.text, phase: item.phase })
         if (item.type === 'imageGeneration' && !failed) {
+          if (meetingSession?.isTopic && !art) {
+            if (id !== expected || item.status !== 'completed') return
+            const bytes = previews.length < 8 && await previewBytes(item,threadId).catch(()=>null)
+            if (!bytes || previewSize + bytes.length > maxImageBytes) {
+              await onEvent('未收到有效预览图或已超过本轮图片上限，已跳过。')
+              return
+            }
+            const hash = createHash('sha256').update(bytes).digest('hex')
+            if (generatedHashes.has(hash)) return
+            generatedHashes.add(hash)
+            previews.push(bytes)
+            previewSize += bytes.length
+            onActivity?.({type:'artifact',label:'已生成预览图'})
+            return
+          }
           imageItem = item
           onActivity?.({type:'artifact',label:'已生成图片'})
           if(typeof item.result==='string' && item.result.length) {
@@ -583,7 +699,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     return notifications
   }
   const cliStart = performance.now()
-  const client = warm?.client || startCodex(directory, handleMessage)
+  const client = warm?.client || startCodex(directory, handleMessage, localTools, explorationWorkspace || meetingSession?.exploration || (!meetingSession?.isTopic && !compact))
   onHealthProbe?.(() => client.connected)
   if (warm) client.listen(handleMessage)
   const generation = client.compactions
@@ -640,21 +756,57 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     }
     const threadStart = performance.now()
     rollout = warm?.rollout
-    const modelOptions = await codexTurnSettings(client, directory, threadId, settings)
+    const local = localTools && !warm ? (await client.request('config/read',{cwd:directory})).config : undefined
+    const modelOptions = await codexTurnSettings(client, directory, branchFrom?.threadId || threadId, settings, local)
     const approvalPolicy = unattended ? (desktopApi ? desktopApprovalPolicy : 'never') : 'on-request'
     const options = { cwd: directory, sandbox, approvalPolicy, approvalsReviewer: 'user' }
     if (modelOptions.model) options.model = modelOptions.model
     if (modelOptions.effort) options.config = { model_reasoning_effort: modelOptions.effort }
+    if (localTools && !warm) {
+      // Config tables merge by server name, so an empty table by itself
+      // would leave user-configured external tools enabled.
+      const mcp_servers = Object.fromEntries(Object.keys(local.mcp_servers || {}).map(name=>[name,{enabled:false}]))
+      options.config = {...options.config,mcp_servers}
+      if (restricted) options.config.sandbox_workspace_write={
+        writable_roots:[],network_access:false,exclude_tmpdir_env_var:true,exclude_slash_tmp:true
+      }
+    }
+    if (handoff) options.config = {...options.config,sandbox_workspace_write:{writable_roots:[],network_access:false}}
     let lostHistory = false
     if (!warm) {
       const startThread = async () => {
         // A successful resume or fork retains history, even with a new ID.
-        lostHistory = Boolean(threadId)
+        lostHistory = Boolean(threadId || handoff)
         const session = await requestWithTools('thread/start', options, {dynamicTools:[unityBuildTool]})
         timing.sessionMode = lostHistory ? 'rebuild' : 'new'
         return session
       }
-      const session = await acquireThread(client, threadId, options, {signal, onEvent, recoverFromTranscript, startThread, timing})
+      const verifyBranch = handoff ? s=>checkHandoffSession(s,directory,options.approvalPolicy) : undefined
+      // Only an automatic work handoff with a complete replacement
+      // brief can recover. Explicit topic branches must keep their boundary.
+      const recoverBranch = handoff && recoverFromTranscript && typeof recoveryPrompt === 'function' ? async discarded => {
+        signal.throwIfAborted()
+        const fresh = await startThread()
+        const created = fresh?.thread
+        if (typeof created?.id !== 'string' || !created.id.trim() || created.id.trim() !== created.id ||
+            created.id === branchFrom.threadId || created.id === discarded || created.forkedFromId || created.turns?.length) {
+          throw Object.assign(new Error('Codex 未返回独立的交接会话，未提交消息。'),{code:'permission'})
+        }
+        verifyBranch(fresh)
+        return fresh
+      } : undefined
+      const session = await acquireThread(client, threadId, options, {signal, onEvent, recoverFromTranscript, startThread, timing, branchFrom, recoverBranch, verifyBranch})
+      if (explorationWorkspace) checkExplorationSession(session,directory)
+      if ((meetingSession?.isTopic || restricted) && timing.sessionMode === 'resume' && session?.thread?.id !== threadId) {
+        throw Object.assign(new Error('Codex 未续接指定会话，尚未提交本轮消息。'),{code:'permission'})
+      }
+      if (lockedDiscussion && (session?.sandbox?.type !== 'readOnly' || session.sandbox.networkAccess !== false ||
+          session.approvalPolicy !== 'never' || !session.cwd || path.relative(directory,session.cwd))) {
+        throw Object.assign(new Error('Codex 未确认当前目录的只读沙箱，尚未提交本轮消息。'),{code:'permission'})
+      }
+      if (meetingSession?.isTopic && sandbox === 'workspace-write' && session?.sandbox?.type !== 'workspaceWrite') {
+        throw Object.assign(new Error('Codex 未确认工作区写入权限，尚未提交本轮消息。'),{code:'permission'})
+      }
       threadId = session?.thread?.id
       if (typeof threadId !== 'string' || !threadId.trim()) throw new Error('Codex 未返回有效的会话 ID，任务尚未提交。')
       rollout = session.thread.path
@@ -689,7 +841,10 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     submitted = performance.now()
     submitting = true
     const started = await client.request('turn/start', turn)
-    activeTurn = started.turn.id
+    activeTurn = started?.turn?.id
+    if (typeof activeTurn !== 'string' || !activeTurn.trim()) {
+      throw Object.assign(new Error('Codex 未返回有效回合 ID，请核对执行结果。'), {unconfirmedTurn:true})
+    }
     turnReady.resolve(activeTurn)
     if(art && meetingSession?.batchMinutes && meetingSession.batchMinutes*48_000<=2147483647) {
       batchTimer=setTimeout(()=>finishBatch(activeTurn,'本批接近执行时限').catch(()=>{}),
@@ -710,7 +865,8 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
     const finals = entries.filter(entry => entry.phase === 'final_answer')
     const text = (finals.length ? finals : entries).map(entry => entry.text).join('\n\n') || [...accumulated.values()].join('\n\n')
     if (onDelta && !streamedItem && text) await onDelta(text)
-    const result = { text, threadId }
+    const result = { text, threadId, turnId:activeTurn }
+    if (previews.length) result.previewImages = previews
     if(generatedHashes.size) result.generatedHashes=[...generatedHashes]
     if (typeof unityBuild === 'function' && sandboxType === 'readOnly') result.unityBuildBlocked = true
     // Reused images copied to the workspace are validated by store.collect.
@@ -724,7 +880,7 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   } catch (error) {
     // The meeting scheduler normally retries a failed step once. A dropped
     // connection after submission is ambiguous, so never start a second copy.
-    if (pool && submitting && !terminalSeen && !signal.aborted && error.rpcCode == null) {
+    if ((pool || restricted) && submitting && !terminalSeen && !signal.aborted && error.rpcCode == null) {
       throw Object.assign(new Error(error.message + '。已提交的回合结果未确认，请核对记录后再重试。', {cause:error}), {unconfirmedTurn:true})
     }
     throw error
@@ -755,22 +911,61 @@ async function runCodex({ threadId, cwd, prompt, signal, onEvent, onDelta, onThr
   }
 }
 
-export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, approveComputerUse, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onProgress, onHealthProbe, onTiming, unityBuild }) {
+export async function runAgent({ engine, cliWorkspace=false, workerId, threadId, branchFrom, projectChat=false, explorationWorkspace=false, readAttachments=false, attachmentRoot, cwd, prompt, onSteer, readOnly=false, terminalSandbox=true, signal = new AbortController().signal, onEvent = noEvent, onDelta, onThread = noEvent, art = false, approve = denyApproval, approveComputerUse, unattended = false, inputImages = [], outputSchema, recoverFromTranscript = false, recoveryPrompt, model, reasoningEffort, deepseekConfig, meetingSession, geminiSettings, managedTimeout, onActivity, onProgress, onHealthProbe, onTiming, unityBuild }) {
   signal.throwIfAborted()
   if (!prompt?.trim()) throw new Error('任务内容不能为空。')
+  const lockedDiscussion = engine === 'codex' && projectChat
+  if ((readAttachments || attachmentRoot) && (!lockedDiscussion || explorationWorkspace || art)) {
+    throw new Error('附件只读模式仅用于 Codex 项目讨论。')
+  }
+  if (lockedDiscussion) {
+    if (art) throw new Error('只读话题不能出图。')
+    readOnly = unattended = terminalSandbox = true
+    approveComputerUse = unityBuild = undefined
+  }
+  if (explorationWorkspace) {
+    if (!['codex','gemini'].includes(engine) || projectChat || art || (engine==='codex' && readOnly)) {
+      throw Object.assign(new Error('探索执行仅支持 Codex 或 Gemini 的独立工作目录。'),{code:'permission'})
+    }
+    terminalSandbox = true
+    unattended = true
+    approveComputerUse = unityBuild = undefined
+  }
+  // Ordinary topic forks (including read-only and exploration) must retain
+  // their explicit boundary. Only a designated work handoff can rebuild.
+  const handoff = engine === 'codex' && branchFrom != null && !readOnly && !explorationWorkspace &&
+    (meetingSession?.isTopic === false || (meetingSession?.isTopic === true &&
+      meetingSession.workHandoff === true && !meetingSession.exploration && !art))
+  if (branchFrom != null) {
+    const valid = id => typeof id === 'string' && id.trim() && id === id.trim() && !/[\r\n]/.test(id)
+    if (!valid(branchFrom.threadId) || (branchFrom.turnId != null && !valid(branchFrom.turnId))) {
+      throw new Error('缺少有效的原会话或分支位置。')
+    }
+    if (engine !== 'codex' && !(engine === 'gemini' && projectChat && !art)) {
+      throw new Error('当前驱动或执行方式不支持原生会话分支。')
+    }
+    if (handoff) {
+      if (!branchFrom.turnId) throw new Error('工作交接需要指定原会话回合，未提交消息。')
+      terminalSandbox = unattended = true
+    }
+    // Never take a warm connection to the parent for a branch request.
+    threadId = undefined
+  }
   const settings = model !== undefined || reasoningEffort !== undefined ? normalizeModelSettings(engine, { model, reasoningEffort }) : undefined
-  if (engine === 'codex') return runCodex({ workerId, threadId, onSteer, readOnly, terminalSandbox, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, meetingSession, onActivity, onHealthProbe, onTiming, unityBuild })
+  if (engine === 'codex') return runCodex({ workerId, threadId, branchFrom, handoff, explorationWorkspace, lockedDiscussion, attachmentRoot, onSteer, readOnly, terminalSandbox, cwd, prompt, signal, onEvent, onDelta, onThread, art, approve, approveComputerUse, unattended, inputImages, outputSchema, recoverFromTranscript, recoveryPrompt, settings, meetingSession, onActivity, onHealthProbe, onTiming, unityBuild })
   if (inputImages.length) throw new Error('当前图像输入需要 Codex CLI。')
   if (engine === 'gemini' && !art) {
-    const options={readOnly,cwd,prompt,signal,onEvent,onDelta,onThread,outputSchema,...settings,
-      geminiSettings:geminiSettings && withUserRestrictions(geminiSettings),managedTimeout,onActivity,onProgress,onHealthProbe}
-    try { return await runGemini({...options,threadId}) }
+    if (projectChat && outputSchema) throw new Error('Gemini 项目对话仅支持文字回复。')
+    const run=projectChat ? runGeminiChat : runGemini
+    const options={cwd,prompt,signal,onEvent,onDelta,onThread,...settings,managedTimeout,onActivity,onProgress,onHealthProbe,
+      ...(projectChat ? {branchFrom} : {readOnly,outputSchema,explorationWorkspace,geminiSettings:geminiSettings && withUserRestrictions(geminiSettings)})}
+    try { return await run({...options,threadId}) }
     catch (error) {
-      if (!recoverFromTranscript || !error.missingConversation) throw error
+      if (branchFrom || !recoverFromTranscript || !error.missingConversation || (projectChat && (!recoveryPrompt || error.unconfirmedTurn))) throw error
       signal.throwIfAborted()
       await onEvent('Gemini 会话已不存在，使用已保存的工作记录重新开始')
       if (recoveryPrompt) options.prompt = await rebuildPrompt(recoveryPrompt, signal)
-      return runGemini(options)
+      return run(options)
     }
   }
   if (outputSchema) throw new Error('结构化输出需要 Codex CLI 或 Antigravity CLI。')

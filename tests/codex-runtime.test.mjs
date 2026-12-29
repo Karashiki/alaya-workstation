@@ -1,8 +1,42 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { win32 } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, win32 } from 'node:path'
 import { codexEnvironment } from '../models.mjs'
-import { checkCodexRuntime, codexSandboxMode, codexSandboxStatus, isProvisioningFailure } from '../codex-runtime.mjs'
+import { checkCodexRuntime, codexSandboxMode, codexSandboxStatus, createCodexTemp, isProvisioningFailure } from '../codex-runtime.mjs'
+
+test('Codex replaces mixed-case temp aliases only in the child and removes nested scratch files', async t => {
+  const parent = Object.freeze({ Temp: 'old', TMP: 'old', tmpdir: 'old', tMp: 'old', CODEX_HOME: 'profile', TEMP_DATA: 'keep' })
+  const temp = createCodexTemp(parent)
+  t.after(temp.cleanup)
+  const path = temp.env.TEMP
+  assert.equal(dirname(path), realpathSync.native(tmpdir()))
+  assert.deepEqual(temp.env, { TEMP: path, TMP: path, TMPDIR: path, CODEX_HOME: 'profile', TEMP_DATA: 'keep' })
+  mkdirSync(join(path, 'nested'))
+  writeFileSync(join(path, 'nested', 'probe.txt'), 'test')
+  await temp.cleanup()
+  assert.equal(existsSync(path), false)
+})
+
+test('a replacement directory at a former Codex temp path is left intact', async t => {
+  const temp = createCodexTemp({})
+  const path = temp.env.TEMP
+  const saved = path + '-saved'
+  const marker = join(path, 'owner.txt')
+  renameSync(path, saved)
+  t.after(() => {
+    if (existsSync(marker)) unlinkSync(marker)
+    if (existsSync(path)) rmdirSync(path)
+    rmdirSync(saved)
+  })
+  mkdirSync(path)
+  temp.discardEmpty()
+  assert.ok(existsSync(path))
+  writeFileSync(marker, 'replacement')
+  await temp.cleanup()
+  assert.equal(readFileSync(marker, 'utf8'), 'replacement')
+})
 
 test('standalone Codex processes drop desktop registration without changing the parent or sandbox settings', () => {
   const keep = {

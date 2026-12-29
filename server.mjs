@@ -18,12 +18,14 @@ import { streamZip } from './zip.mjs';
 import { discoverTools, toolError, loadTool, executeToolCommand } from './project-tools.mjs';
 import { loadRuntimeConfig, runWorkstation } from './lifecycle.mjs';
 import * as desktop from './folders.mjs';
-import { measureMeeting, usageCsv, childUsageCsv } from './meeting-usage.mjs';
+import { measureMeeting, topicUsageHistory, usageCsv, childUsageCsv } from './meeting-usage.mjs';
 import { analyzeUsage, usageMarkdown } from './usage-report.mjs';
 
 const root = fileURLToPath(new URL('.',import.meta.url));
 const publicFiles = new Set(['/index.html','/brand.svg','/style.css','/app.js','/attachments.js','/people.js','/people.css','/conversations.js','/conversations.css','/usage.js','/usage.css','/library.js','/library.css','/albums.js','/image-tags.js','/image-tags.css','/room-thread.js','/room-thread.css','/room-lists.js','/room-lists.css']);
 publicFiles.add('/task-tree.js');
+publicFiles.add('/topics.js');
+publicFiles.add('/topics.css');
 publicFiles.add('/project-tools.js');
 publicFiles.add('/sync.js');
 publicFiles.add('/sync.css');
@@ -100,23 +102,29 @@ export function createUsageReader(store,measure=measureMeeting) {
   const pending=new Map();
   return async id=>{
     const room=store.get('meetings',id);
-    if(!room || room.mode!=='collaboration') throw new InputError('找不到协作会议',404);
-    if(!['review','completed'].includes(room.status)) throw new InputError('本次会议尚未交付，请在交付后生成用量报告。',409);
+    if(!room || !['collaboration','topic'].includes(room.mode)) throw new InputError('找不到会议或话题',404);
+    const topic=room.mode==='topic';
+    if(topic && (room.status!=='idle' || room.activeRunIds?.length)) throw new InputError('请在当前话题执行结束后生成用量报告。',409);
+    if(!topic && !['review','completed'].includes(room.status)) throw new InputError('本次会议尚未交付，请在交付后生成用量报告。',409);
     const key=[id,room.revision,room.status].join('/');
     if(pending.has(key)) return pending.get(key);
     // Snapshot only this room. Neither the client nor a file download can supply
     // log paths, workspace names, employee IDs or a time range.
     const project=store.get('projects',room.projectId);
     const workers=store.rows('workers').filter(w=>w.projectId===room.projectId);
-    const runs=store.rows('runs').filter(r=>r.roomId===id && r.projectId===room.projectId);
-    if(!project) throw new InputError('找不到会议所属项目',404);
+    const projectRuns=store.rows('runs').filter(r=>r.projectId===room.projectId);
+    const runs=projectRuns.filter(r=>r.roomId===id);
+    if(!project) throw new InputError('找不到所属项目',404);
+    const input={room,project,workers,runs,discussionRoot:store.discussionRoot,explorationRoot:store.explorationRoot};
+    if(topic) Object.assign(input,topicUsageHistory(input,projectRuns));
     const job=(async()=>{
       let raw;
-      try { raw=await measure({room,project,workers,runs}); }
+      try { raw=await measure(input); }
       catch { throw new InputError('用量记录暂时无法读取，请检查本地会话日志后重试。',500); }
       const latest=store.get('meetings',id);
-      if(!latest || latest.status!==room.status || latest.revision!==room.revision || raw.inProgress) {
-        throw new InputError('会议状态已更新，请在交付后重新生成报告。',409);
+      if(!latest || latest.mode!==room.mode || latest.status!==room.status || latest.revision!==room.revision ||
+          (topic && latest.activeRunIds?.length) || raw.inProgress) {
+        throw new InputError(topic?'话题已更新，请在执行结束后重新生成报告。':'会议状态已更新，请在交付后重新生成报告。',409);
       }
       const report=analyzeUsage(raw);
       return {report,markdown:usageMarkdown(report),csv:usageCsv(raw),
@@ -322,7 +330,12 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
           if(typeof data.projectId!=='string' || (data.workerId!==undefined && typeof data.workerId!=='string') ||
             data.path!==undefined) throw new InputError('请指定要打开的项目或员工');
           try {
-            const directory=data.workerId===undefined ? store.projectDir(data.projectId)
+            let directory;
+            if(data.meetingId!==undefined) {
+              const m=store.get('meetings',data.meetingId);
+              if(!m || m.projectId!==data.projectId || data.workerId!==undefined) throw new Error('请选择当前项目的探索工作区');
+              directory=store.explorations.local(m).workspace;
+            } else directory=data.workerId===undefined ? store.projectDir(data.projectId)
               : store.workerDir(data.projectId,data.workerId);
             await openFolder(directory);
           } catch(error) { throw new InputError(error.message); }
@@ -334,7 +347,7 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
         if(key && (typeof key!=='string' || !/^[A-Za-z0-9_-]{1,100}$/.test(key))) throw new InputError('请求标识无效');
         // Resolve ambiguous input without holding a write transaction across a CLI call.
         const plan=data.action==='chat.send' && !(key && store.get('requests',key)) ? await studio.classify(data) : undefined;
-        if(!key) return json(res,200,studio.action(data,plan));
+        if(!key||['topic.changes','topic.diff','work.preview'].includes(data.action)) return json(res,200,studio.action(data,plan));
         const hash=createHash('sha256').update(JSON.stringify(data)).digest('hex');
         const result=store.tx(()=>{
           const receipt=store.get('requests',key);
@@ -342,7 +355,11 @@ export function createServer({dataDir=process.env.ALAYA_DATA_DIR || process.env.
             if(receipt.hash!==hash) throw new InputError('同一请求标识对应了不同操作',409);
             return receipt.result;
           }
-          const result=studio.action(data,plan);
+          const value=studio.action(data,plan);
+          // Topic mutations refresh the state. A receipt needs only a pointer,
+          // never an extra permanent copy of the entire transcript per send.
+          const result=data.action.startsWith('topic.')?{id:value.id,revision:value.revision,
+            ...(value.clarification?{clarification:value.clarification}:{})}:value;
           store.add('requests',{id:key,hash,result});
           return result;
         });

@@ -10,6 +10,19 @@ import {createDesktopAccess,desktopRequest} from '../computer-use.mjs';
 
 const notepad={app:'notepad.exe',name:'记事本'};
 
+test('项目对话复用任务编号时，手动电脑授权只延续到本轮结束',async()=>{
+  let decisions=0;
+  const store={get:table=>table==='workers'?{engine:'codex',projectId:'p'}:{status:'running'}};
+  const access=createDesktopAccess({store,event:()=>{},askApproval:async()=>{decisions++;return true;}});
+  for(const id of ['first','second']) {
+    const ask=access.forRun({id,projectId:'p',workerId:'w',taskId:'t',topicRun:true},new AbortController().signal);
+    assert.equal(await ask(notepad),true);
+    assert.equal(await ask(notepad),true);
+    access.release(id);
+  }
+  assert.equal(decisions,2);
+});
+
 test('电脑授权只匹配受支持的应用请求，不按提示词或显示名称判断',()=>{
   const meta={connector_id:'computer-use',codex_approval_kind:'mcp_tool_call',tool_params:{app:notepad.app}};
   const request={serverName:'node_repl',mode:'form',requestedSchema:{type:'object',properties:{}},

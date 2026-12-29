@@ -84,6 +84,62 @@ test('report requests are read-only, isolated by meeting and not allowed until d
   assert.equal(scans,0);
 });
 
+test('topics bill only the runs they launched, including hidden history and retries',async()=>{
+  const {store,room,data}=records('idle');
+  Object.assign(room,{mode:'topic',activeRunIds:[],runIds:['a']});
+  const branch={...room,id:'other',archived:true,runIds:['a','b','c','unrelated']};
+  const fresh={...room,id:'fresh',runIds:['a','b','c']};
+  data.meetings.push(branch,fresh);
+  Object.assign(data.runs[1],{projectChat:true});
+  Object.assign(data.runs[4],{projectChat:true,engine:'gemini',contextMode:'fork',geminiThreadId:'gemini-branch'});
+  const before=structuredClone(data);
+  const read=createUsageReader(store);
+  const [main,child,empty]=await Promise.all(['m','other','fresh'].map(read));
+  assert.deepEqual(data,before);
+  assert.equal(main.report.totals.total,500);
+  assert.equal(main.report.retries,1);
+  assert.equal(main.report.coverage,'3 / 3');
+  assert.equal(main.report.status,'空闲');
+  assert.deepEqual(main.report.warnings,[]);
+  assert.deepEqual(main.report.phases.map(p=>p.name),['执行','对话']);
+  assert.equal(child.report.totals.total,100);
+  assert.equal(child.report.steps[0].source,'工位上报');
+  assert.equal(child.report.forks,1);
+  assert.equal(child.report.status,'已归档');
+  assert.deepEqual(child.report.warnings,[]);
+  assert.equal(child.report.coverage,'1 / 1');
+  assert.match(child.markdown,/话题 ID 为 other/);
+  assert.match(child.markdown,/分支继承的历史用量只计入原话题/);
+  assert.match(child.csv,/"gemini-branch","","是"/);
+  assert.doesNotMatch(child.csv,/"a"|"b"|"c"|会议修订号|foreign/);
+  assert.equal(empty.report.coverage,'0 / 0');
+  assert.equal(empty.report.totals.total,null);
+  assert.deepEqual(empty.report.warnings,[]);
+  assert.match(empty.markdown,/本话题还没有发起/);
+  assert.doesNotMatch(empty.markdown,/验收|缺失记录|请检查本机/);
+});
+
+test('topic reports reject active or stale snapshots and keep linked-thread history out of billed runs',async()=>{
+  const {store,room,data}=records('working');
+  Object.assign(room,{mode:'topic',activeRunIds:['a']});
+  const read=createUsageReader(store,async args=>{
+    assert.equal(args.runs.length,3);
+    assert.equal(args.threadStarts.get('old'),'2026-12-17T01:00:00Z');
+    room.revision++;
+    return measureMeeting(args);
+  });
+  Object.assign(data.runs[0],{codexThreadId:'old'});
+  Object.assign(data.runs[4],{codexThreadId:'old',startedAt:'2026-12-17T01:00:00Z'});
+  Object.assign(data.runs[3],{codexThreadId:'old',startedAt:'2026-12-16T01:00:00Z'});
+  await assert.rejects(read('m'),{status:409});
+  room.status='idle';
+  await assert.rejects(read('m'),{status:409});
+  assert.equal(room.revision,1);
+  room.activeRunIds=[];
+  await assert.rejects(read('m'),{status:409});
+  assert.equal(room.revision,2);
+});
+
 test('concurrent readers share the scan, reject stale revisions and release failed requests',async()=>{
   const {store,room}=records();
   const gate=Promise.withResolvers();

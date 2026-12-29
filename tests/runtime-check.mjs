@@ -108,6 +108,7 @@ try {
   assert.equal(pm.toolProfile,'standard');
   assert.deepEqual(pm.allowedCommands,[]);
 
+  await nav('workers');
   await click('worker-new');
   await name.fill('验证员');
   await field('provider').selectOption('deepseek');

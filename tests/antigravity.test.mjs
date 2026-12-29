@@ -111,6 +111,31 @@ test('会话权限逐轮采用独立文件，不暴露在命令行，成功、�
   for (const file of files) await assert.rejects(readFile(file), { code: 'ENOENT' })
 })
 
+test('Gemini 探索执行在发送前再次收窄权限，启用沙箱并保留用户拒绝规则',async t=>{
+  const reply = "send({event:'result',result:{status:'SUCCESS',response:'完成'}})"
+  const {execute,calls,cwd}=await fakeCli(t,[reply])
+  env(t,'HOME',cwd)
+  env(t,'USERPROFILE',cwd)
+  const dir=path.join(cwd,'.gemini','antigravity-cli')
+  await mkdir(dir,{recursive:true})
+  await writeFile(path.join(dir,'settings.json'),JSON.stringify({toolPermission:'strict',permissions:{deny:['read_file(secret)']}}))
+  const write='write_file('+cwd.replaceAll('\\','/')+')'
+  const geminiSettings={enableTerminalSandbox:false,allowNonWorkspaceAccess:true,
+    permissions:{allow:[write,'read_file(*)','command(regex:^npm test$)','command(regex:^npm run build$)','mcp(*)'],ask:[],deny:[]}}
+  await assert.rejects(execute({explorationWorkspace:true}),{code:'permission'})
+  assert.equal(calls.length,0)
+  await execute({explorationWorkspace:true,terminalSandbox:false,geminiSettings})
+  const observed=JSON.parse(await readFile(path.join(cwd,'observed.json'),'utf8'))
+  assert.equal(observed.toolPermission,'strict')
+  assert.equal(observed.enableTerminalSandbox,true)
+  assert.equal(observed.allowNonWorkspaceAccess,false)
+  assert.deepEqual(observed.permissions.allow,[write,'command(regex:^npm test$)'])
+  assert.ok(observed.permissions.deny.includes('read_file(secret)'))
+  assert.ok(observed.permissions.deny.includes('mcp(*)'))
+  assert.ok(calls[0].includes('--sandbox'))
+  assert.ok(calls[0].includes('accept-edits'))
+})
+
 test('终端沙箱逐次传给 CLI，关闭不跳过权限规则，重开及旧设置仍强制开启', async t => {
   const reply = "send({event:'result',result:{status:'SUCCESS',response:'完成'}})"
   const { execute, calls, cwd } = await fakeCli(t, [reply, reply, reply])

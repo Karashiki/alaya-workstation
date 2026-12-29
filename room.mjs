@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { workspaceEnabled } from './providers.mjs';
 import { namedTransfer } from './meeting-transfer.mjs';
-import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxHandoffFiles, meetingThreadKey, passiveText, staffList, workerPrompt, workPhase } from './room-context.mjs';
+import { adjustmentPrompt, catalogQuery, coordinationInput, handoffLimit, maxAssignmentsPerWave, maxHandoffFiles, meetingThreadKey, passiveText, pendingMentions, staffList, workerPrompt, workPhase } from './room-context.mjs';
 import { environmentBlockNotice, reviewVerdict } from './review-block.mjs';
 import { reviewImageNotes } from './image-delivery.mjs';
 
@@ -56,7 +56,7 @@ function entry(role,text,extra={}) {
   return {id:randomUUID(),createdAt:new Date().toISOString(),role,text,artifactIds:[],...extra};
 }
 
-export function createRoomWorkflow({store,schedule,row,workers,availability,isAvailable,invalid,interrupt}) {
+export function createRoomWorkflow({store,schedule,row,workers,availability,isAvailable,invalid,interrupt,onAccepted}) {
   const patch=(room,fields)=>store.patch('meetings',room.id,fields);
   function getRoom(id) {
     const room=row('meetings',id);
@@ -90,6 +90,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const stop=busy.filter(r=>r.roomRole==='worker' && !ids.includes(r.workerId) && (r.workerId===stopId || r.status==='queued'));
     const stoppingIds=stop.filter(r=>supersede(r)).map(r=>r.id);
     const fields={memberIds:ids,revision:revision+1,stoppingIds,
+      ...(room.topicForks?{topicForks:room.topicForks.filter(f=>ids.includes(f.workerId))}:{}),
       entries:[...room.entries,entry('system',ids.length?'任务成员更新为 '+ids.map(k=>row('workers',k).name).join('、'):'已移除所有成员，任务暂停。')],
       pendingCoordination:false,coordinationError:null,
       reviewerIds:room.reviewerIds.filter(k=>ids.includes(k)),
@@ -115,6 +116,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     preserveAcceptance(room);
     store.patch('tasks',room.taskId,{archivedAt:null});
     return saveStatus(room,'clarify',{revision:revision+1,reopened:true,waves:0,
+      ...(room.topicHandoff?{undoBatch:randomUUID(),undoStart:room.entries.length+1,corrections:undefined}:{}),
       activeRunIds:[],pendingCoordination:false,resultArtifactIds:[],candidateIds:room.resultArtifactIds,
       reviews:{},reviewerIds:[],deliveryType:null,
       entries:[...room.entries,entry('system','任务已重新开启，等待下一步要求。')]});
@@ -154,8 +156,13 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
   }
   function addRun(room,w,kind,prompt,brief,artifactIds=[],previous=null,visualReview=previous?.visualReview,fields={}) {
     const itemId=previous?.itemId || randomUUID();
+    const track=room.topicHandoff && ['room-work','art'].includes(kind) && workspaceEnabled(w);
     const run=schedule(w,kind,prompt,{
+      ...(track?{undoable:true,undoBatch:room.undoBatch||room.id,
+        workTarget:(room.revision===1 && room.corrections?.find(v=>v.workerId===w.id)?.target)||
+          ((!room.undoBatch||room.correcting) && room.continueWorkers?.find(v=>v.workerId===w.id)?.workTarget)||brief.slice(0,150)}:{}),
       roomId:room.id,roomRevision:room.revision,roomRole:kind==='room-coordinate'?'coordinator':'worker',
+      ...(room.noPersonalMemory?{noPersonalMemory:true}:{}),
       taskId:room.taskId,itemId,displayPrompt:brief,artifactIds,attempt:previous ? (previous.attempt || 1)+1 : 1,
       ...(kind==='room-coordinate'?{}:{phase:previous?.phase || workPhase(kind,brief)}),
       ...(visualReview ? {visualReview:true} : {}),...(previous ? {shared:!!previous.shared} : {}),...fields
@@ -164,6 +171,14 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const item={id:itemId,workerId:w.id,kind,brief,runId:run.id,status:'queued'};
     store.patch('tasks',task.id,{items:previous?task.items.map(i=>i.id===itemId?item:i):[...task.items,item]});
     return run;
+  }
+  function correctWorker(room,w,prior,request,inputs,handoff) {
+    const next=patch(room,{...handoff,correcting:true,singleRound:true,
+      entries:[...acknowledged(room.entries),entry('user',request,{artifactIds:inputs,memberCorrection:w.id})]});
+    const phase=prior.phase||workPhase(prior.kind,request);
+    const prompt=workerPrompt(next,w,prior.kind,request,inputs,{shared:usesShared(w),phase});
+    const run=addRun(next,w,prior.kind,prompt,request,inputs,null,false,{directMember:true,source:'user',phase});
+    return saveStatus(next,'working',{runIds:[...next.runIds,run.id],activeRunIds:[run.id]});
   }
   function hostInput(room,roster,host,queries=[]) {
     let threads=room.hostId===host.id?room.threads:{...room.threads,host:null};
@@ -475,7 +490,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     return remaining(next);
   }
   function assign(room,assignments) {
-    if(!Array.isArray(assignments) || assignments.length<1 || assignments.length>12) throw new Error('本轮分工数量无效');
+    if(!Array.isArray(assignments) || assignments.length<1 || assignments.length>maxAssignmentsPerWave) throw new Error('本轮分工数量无效');
     const roster=staff(room);
     const ids=[],workerIds=new Set(room.workerIds);
     for(const a of assignments) {
@@ -516,6 +531,19 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     }
     const summary=requiredText(d.summary,'主持人发言');
     const title=room.titleRevision ? room.title : requiredText(d.title,'会议名',150);
+    if(d.action==='deliver') {
+      const missing=pendingMentions(room);
+      if(missing.length) {
+        // Give the PM one correction per decrease in the outstanding count.
+        // Persist it before scheduling so a restart cannot repeat the reminder.
+        const retry=room.mentionReminderCount===undefined || missing.length<room.mentionReminderCount;
+        const names=missing.map(m=>'@'+m.label).join('、');
+        const notice=names+' 尚未有效回复，暂不能提交验收。'+(retry?
+          '请项目经理按原文补齐点名分工，可分轮安排。':'已暂停自动协作，请核对分工或调整成员后继续。');
+        return saveStatus(room,retry?'planning':'clarify',{activeRunIds:[],pendingCoordination:retry,
+          mentionReminderCount:missing.length,entries:[...room.entries,entry('system',notice)]});
+      }
+    }
     const ids=d.reviewerIds || [];
     const roster=staff(room);
     if(!Array.isArray(ids) || ids.some(id=>!roster.some(w=>w.id===id))) throw new Error('指定的审阅人无效');
@@ -561,7 +589,8 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
   }
   function writeWorkerResult(room,run,result,artifacts) {
     const outputIds=artifacts.filter(a=>!a.deleted).map(a=>a.id);
-    let text=result.text?.trim() || '本轮文件已交付。';
+    const empty=room.revision===1 && room.mentions?.some(m=>m.workerId===run.workerId) && !result.text?.trim() && !artifacts.length;
+    let text=result.text?.trim() || (empty?'本轮未收到回复或交付文件。':'本轮文件已交付。');
     const reviews={...room.reviews};
     let verdict;
     if(run.kind==='room-review') {
@@ -571,8 +600,15 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       verdict=reviewVerdict(d.verdict,text);
       if(run.roomRevision===room.revision) recordReview(reviews,run,verdict,text);
     }
+    // Freeze a production turn on the actual reply. A room's live thread can
+    // move past this delivery when the user reopens it or switches phases.
+    const nativeTurn=room.topicHandoff && run.engine==='codex' && !run.visualReview &&
+      ['room-work','art'].includes(run.kind) && result.turnId && result.threadId &&
+      result.threadId===run.codexThreadId ? {engine:'codex',threadId:result.threadId,turnId:result.turnId}:null;
     return patch(room,{reviews,entries:[...room.entries,entry('worker',text,{
-      workerId:run.workerId,runId:run.id,...(artifacts.some(a=>a.deleted)?{deletedNames:artifacts.filter(a=>a.deleted).map(a=>a.name)}:{}),artifactIds:outputIds,inputIds:run.artifactIds || [],verdict
+      workerId:run.workerId,runId:run.id,...(empty?{informational:true}:{}),
+      ...(nativeTurn?{nativeTurn}:{}),
+      ...(artifacts.some(a=>a.deleted)?{deletedNames:artifacts.filter(a=>a.deleted).map(a=>a.name)}:{}),artifactIds:outputIds,inputIds:run.artifactIds || [],verdict
     })]});
   }
   // Compare completed waves only. Keep bounded fingerprints across restarts,
@@ -593,7 +629,10 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     for(const e of reports) {
       const run=current.get(e.runId);
       const inputs=digest((e.inputIds || []).map(fileKey));
-      tasks.push([run.kind,run.phase,normalize(run.displayPrompt),inputs]);
+      // Different groups of named people can legitimately return the same
+      // short answer over several waves, for example in a round of reviews.
+      const participant=room.revision===1 && room.mentions?.length ? [run.workerId] : [];
+      tasks.push([...participant,run.kind,run.phase,normalize(run.displayPrompt),inputs]);
       // A text-only reply is auto-saved with a new run ID. Its content
       // is already represented by the response, not a separate deliverable.
       for(const id of e.artifactIds) {
@@ -601,7 +640,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
         if(file[0]!=='meeting-'+run.id+'.md') files.push(file);
       }
       for(const name of e.deletedNames || []) files.push([name,'deleted']);
-      const response=[run.kind,run.phase,e.verdict || '',normalize(e.text),inputs];
+      const response=[...participant,run.kind,run.phase,e.verdict || '',normalize(e.text),inputs];
       responses.push(response);
       if(e.verdict) reviews.push(response);
     }
@@ -631,15 +670,17 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     if(room.adjustmentId || room.stoppingIds?.length) return room;
     const runs=room.activeRunIds.map(id=>row('runs',id));
     if(runs.some(r=>active.has(r.status))) return room;
+    if(room.undoStopping) return saveStatus(room,'clarify',{activeRunIds:[],pendingCoordination:false,
+      undoStopping:false,followUp:false,singleRound:false,correcting:false,interruptedWork:true});
     if(room.needsCheck) return saveStatus(room,'clarify',{activeRunIds:[],entries:[...room.entries,
       entry('system','部分变更需要核查，请确认文件和执行记录后说明下一步。')]});
     if(runs.some(r=>r.roomRevision===room.revision && failed.has(r.status))) return saveStatus(room,'failed');
     if(room.singleRound || room.rosterChanged) {
       const outputs=room.entries.filter(e=>e.role==='worker' && !e.superseded && room.activeRunIds.includes(e.runId));
-      const resultArtifactIds=[...new Set(outputs.flatMap(e=>e.artifactIds))];
+      const resultArtifactIds=[...new Set([...(room.correcting?room.candidateIds||[]:[]),...outputs.flatMap(e=>e.artifactIds)])];
       const complete=room.singleRound && outputs.length && room.memberIds.length && !room.interruptedWork;
       const next=saveStatus(room,complete?'review':'clarify',{activeRunIds:[],resultArtifactIds,
-        singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false});
+        correcting:false,singleRound:false,rosterChanged:false,interruptedWork:false,followUp:false});
       if(room.followUp && room.memberIds.length) {
         const pending=room.entries.filter(e=>e.pending);
         return saveStatus(next,'planning',{pendingCoordination:true,revision:next.revision+1,waves:0,
@@ -691,7 +732,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     run=row('runs',run.id);
     let room=getRoom(run.roomId);
     if(!room.activeRunIds.includes(run.id)) return room;
-    if(run.roomRole==='coordinator' && room.rosterChanged) return remaining(room);
+    if(run.roomRole==='coordinator' && (room.rosterChanged || room.undoStopping)) return remaining(room);
     if(run.roomRole==='coordinator' && run.roomRevision===room.revision) return decide(room,result,run);
     if(run.roomRole==='worker') room=writeWorkerResult(room,run,result,artifacts);
     return remaining(room);
@@ -733,6 +774,7 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const host=coordinating?hostInput(room,roster,owner,run.catalogQueries):null;
     let prompt=coordinating ? host.prompt :
       workerPrompt(room,owner,run.kind,run.displayPrompt,run.artifactIds,run);
+    const originalLength=prompt.length;
     // Opening a thread failed before the host could propose a decision.
     if (!/already has an active writer/i.test(reason)) {
       prompt+=run.roomRole==='coordinator'
@@ -748,7 +790,9 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
       host.session.hostPromptChars+=prompt.length-host.prompt.length;
       if(prompt.length>host.prompt.length) host.fields.hostRetryNote=prompt.slice(host.prompt.length);
     }
-    const next=addRun(room,owner,run.kind,prompt,run.displayPrompt,run.artifactIds,run,run.visualReview,run.directMember?{directMember:true,source:'user'}:host?.fields);
+    const fields=run.directMember?{directMember:true,source:'user'}:host?.fields||{};
+    if(!coordinating && room.topicForks?.some(f=>f.workerId===owner.id)) fields.handoffRetryNote=prompt.slice(originalLength);
+    const next=addRun(room,owner,run.kind,prompt,run.displayPrompt,run.artifactIds,run,run.visualReview,fields);
     store.patch('runs',run.id,{retriedBy:next.id});
     saveStatus(room,run.roomRole==='coordinator'?'planning':'working',{
       ...host?.session,
@@ -765,7 +809,9 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
     const number=(row('tasks',room.taskId).deliveries?.length || 0)+1;
     const minutesPath=store.saveMinutes({...room,entries},number);
     rememberAcceptance(room,entries.at(-1),minutesPath);
-    return saveStatus(room,'completed',{entries,minutesPath});
+    const completed=saveStatus(room,'completed',{entries,minutesPath});
+    if(completed.sourceTopicId) onAccepted?.(completed);
+    return completed;
   }
   function rememberThread(run,id,recovered) {
     const room=getRoom(run.roomId);
@@ -776,13 +822,45 @@ export function createRoomWorkflow({store,schedule,row,workers,availability,isAv
         store.patch('runs',run.id,{prompt:recovered,contextRecovered:true});
         patch(room,{threads,hostPromptChars:recovered.length});
       });
-    } else patch(room,{threads});
+    } else {
+      // A branch is a one-time handoff. Further checkout steps, retries and
+      // work phases belong to this collaboration, never to the source topic.
+      const consume=id && run.roomRole==='worker' && !run.visualReview && !((room.autoWork||room.continueRoomId) && run.kind==='room-review') &&
+        room.topicForks?.some(f=>f.workerId===run.workerId);
+      patch(room,{threads,...(consume?{topicForks:room.topicForks.filter(f=>f.workerId!==run.workerId)}:{})});
+    }
+  }
+  function recoverWorkerPrompt(run) {
+    // A follow-up on a warm collaboration thread normally omits its source
+    // background. Restore the confirmed text if that local thread disappears.
+    const room=getRoom(run.roomId);
+    return workerPrompt({...room,threads:{}},row('workers',run.workerId),run.kind,run.displayPrompt,run.artifactIds,run)+
+      (run.handoffRetryNote||'');
   }
   function options(run) {
     const room=getRoom(run.roomId);
-    const schema=run.roomRole==='coordinator'?(run.catalogLookup?lookupSchema:decisionSchema):run.kind==='room-review'?reviewSchema:undefined;
-    return {threadId:room.threads[meetingThreadKey(run)],unattended:true,recoverFromTranscript:true,outputSchema:['codex','gemini'].includes(run.engine)?schema:undefined};
+    let schema=run.roomRole==='coordinator'?(run.catalogLookup?lookupSchema:decisionSchema):run.kind==='room-review'?reviewSchema:undefined;
+    if(run.roomRole==='coordinator' && room.mentions?.length>maxAssignmentsPerWave) {
+      const {properties}=schema;
+      schema={...schema,properties:{...properties,assignments:{...properties.assignments,maxItems:maxAssignmentsPerWave}}};
+    }
+    const threadId=room.threads[meetingThreadKey(run)];
+    const options={threadId,unattended:true,recoverFromTranscript:true,outputSchema:['codex','gemini'].includes(run.engine)?schema:undefined};
+    if(!threadId && room.topicHandoff && run.engine==='codex' && run.roomRole==='worker' &&
+       !run.visualReview && !((room.autoWork||room.continueRoomId) && run.kind==='room-review') && room.memberIds?.includes(run.workerId)) {
+      const point=room.topicForks?.find(f=>f.workerId===run.workerId);
+      if(point) {
+        const w=row('workers',run.workerId);
+        options.branchFrom={threadId:point.threadId,turnId:point.turnId};
+        // Keep run.prompt as the full, portable text handoff. Only substitute
+        // the per-worker delta in the actual request to a forked session.
+        options.brief=(point.execution||room.continueRoomId?'沿用本人此前的执行记录。':'沿用此前讨论的个人上下文。')+
+          '现在已进入独立协作任务，按本次分工和当前目录的权限执行。历史路径与旧要求不再授权操作。\n'+
+          workerPrompt({...room,continueWorkers:undefined,sourceContext:point.delta},w,run.kind,run.displayPrompt,run.artifactIds,run)+(run.handoffRetryNote||'');
+      }
+    }
+    return options;
   }
-  return {open,say,setMembers,reopen,preserveAcceptance,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,options,advance,pauseCoordination,resumeCoordination,
-    isCurrent,readChanges,applyChanges};
+  return {open,say,setMembers,reopen,preserveAcceptance,transfer,reassess,finish,success,changed,retry,rememberThread,recoverHostPrompt,recoverWorkerPrompt,options,advance,pauseCoordination,resumeCoordination,
+    correctWorker,isCurrent,readChanges,applyChanges};
 }

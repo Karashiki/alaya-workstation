@@ -1,5 +1,12 @@
 import { passiveText } from './room-context.mjs';
 
+export function imageFormat(bytes) {
+  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'png';
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'jpg';
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'webp';
+  return null;
+}
+
 // The caller has already authorized and staged these records in this order.
 // Share image payloads only within this handoff, never across review turns.
 export function visualInputs(records) {

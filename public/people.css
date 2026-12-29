@@ -52,6 +52,16 @@ dialog:has(.people) .dialog-heading { position:sticky; top:0; z-index:2; backgro
 .people-list .entry h3 { margin-top:4px; }
 .people-list .copy { font-size:13px; }
 .people-meta { font:12px/1.6 var(--sans); color:var(--muted); }
+.memory-group + .memory-group { margin-top:14px; }
+.memory-group > h3 {
+  display:flex; align-items:center; gap:8px; padding:7px 10px;
+  font-size:14px; background:var(--paper); border-left:3px solid var(--rule);
+}
+.memory-group[data-status=pending] > h3 { border-color:var(--red); }
+.memory-group[data-status=approved] > h3 { border-color:var(--green); }
+.memory-source { margin-top:8px; color:var(--muted); font-size:13px; }
+.memory-source summary { cursor:pointer; }
+.memory-source p { margin:6px 0; }
 .people-lesson { padding-left:12px; border-left:2px solid var(--green); margin:10px 0; }
 .people-lesson button { margin-top:7px; }
 .people-empty { padding:36px 0; text-align:center; color:var(--muted); }

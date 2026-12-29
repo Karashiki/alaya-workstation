@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { rm } from 'node:fs/promises';
 import { assertCompatible, HANDOFF_SCHEMA, syncMetadata } from './version.mjs';
+import { approvedMemory } from './knowledge.mjs';
 import {
   allowedName, baselineProfiles, credentialName, identifier, projectCollections,
   scratchFolders, unityCacheFolders, workspaceNames
@@ -22,8 +23,9 @@ const ignored = new Set([
   '.qwen', '.kimi', '.zcode', '.dsh', '.minimax', '.grok', '.codebuddy', '.opencode', '.ollama', '.lmstudio'
 ]);
 const unityLocal = new Set(['library','temp','logs','obj','usersettings']);
-const localPolicy = ['terminalSandbox','computerUseAutoApprove','allowedCommands','executionMode','toolProfile','cliWorkspace'];
+const localPolicy = ['terminalSandbox','computerUseAutoApprove','allowedCommands','executionMode','toolProfile','cliWorkspace','externalTools'];
 const localFields = new Set([
+  'nativeTurn','branchFrom','topicForks','undoProof','undoRebases',
   'workspace','baseDir','pmError','cwd','rollout','forkFrom','threadId','geminiThreadId','codexThreadId','sentImageHashes',
   'artistThreadId','plannerThreadId','assessmentThread','hostPromptChars','sessionId',
   'deepseek','deepseekConfig','apiKey','secret','accessToken','refreshToken','password','token',...localPolicy
@@ -34,6 +36,7 @@ function check(condition, reason='项目快照不完整或格式无效') {
   if (!condition) throw new Error(reason);
 }
 const object = value => value !== null && typeof value==='object' && !Array.isArray(value);
+const uuid = value => typeof value==='string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
 const stat = file => lstatSync(file,{throwIfNoEntry:false});
 const sha = text => createHash('sha256').update(text).digest('hex');
 const samePath = file => !path.relative(file,realpathSync.native(file));
@@ -145,6 +148,7 @@ function quiescent(records) {
   check(!records.runs.some(r=>['running','waiting'].includes(r.status)) &&
     !records.approvals.some(a=>a.status==='pending' && !['art','support'].includes(a.kind)),
     '请等待当前执行和运行中的审批结束，再交接项目');
+  check(!records.runs.some(r=>r.sandboxId&&r.status==='queued'),'请先完成或停止仍在排队的本机探索任务，再交接项目');
 }
 const machineApproval = approval=>!['art','support','unity-build'].includes(approval.kind);
 function stripLocal(value, removed) {
@@ -159,6 +163,10 @@ function stripLocal(value, removed) {
 }
 function portableRecords({records,snapshots}) {
   quiescent(records);
+  // Only the reviewed text is portable. In particular the user's edits may
+  // have removed sensitive details from the original suggestion.
+  records.memories=records.memories.filter(approvedMemory);
+  for (const m of records.memories) delete m.original;
   // A file deleted long ago can still occur in a baseline, its final
   // manifest, an interrupted run or an artifact. Apply the same policy to
   // every reference before enumerating the content-addressed objects.
@@ -185,6 +193,18 @@ function portableRecords({records,snapshots}) {
     removed.add(a.id);
     return false;
   });
+  // The outcome keeps a list of file names, not artifact IDs. Apply the
+  // same local-file exclusions even after the source artifact was removed.
+  for(const topic of records.meetings) {
+    if(!Array.isArray(topic.outcomes)) continue;
+    for(const outcome of topic.outcomes) {
+      if(!Array.isArray(outcome?.workers)) continue;
+      for(const worker of outcome.workers) {
+        check(Array.isArray(worker?.files) && worker.files.every(allowedName),'协作回流文件名无效');
+        worker.files=worker.files.filter(portable);
+      }
+    }
+  }
   for (const run of records.runs) {
     if (run.status==='queued' && run.artifactIds?.some(id=>removed.has(id))) {
       throw new Error('排队任务引用了仅限本机的附件，请先处理该任务再交接');
@@ -203,9 +223,9 @@ const references = new Map();
 for (const [collection,names] of Object.entries({
   projects:['projectId'],
   workers:['workerId','ownerId','artistId','plannerId','fromId','toId','requesterId','workerIds',
-    'reviewerIds','hostId','pmId','transferredFrom','memberIds','originWorkerId'],
+    'reviewerIds','hostId','pmId','transferredFrom','memberIds','originWorkerId','leadId','participantIds'],
   tasks:['taskId','focusId','taskIds','parentId','originTaskId'],
-  meetings:['meetingId','roomId','meetingIds','convertedRoomId'],
+  meetings:['meetingId','roomId','meetingIds','convertedRoomId','mainTopicId','sourceTopicId','continueRoomId'],
   runs:['runId','activeRunIds','stoppingIds','runIds','handoffIds','currentRunId','artRunId',
     'retriedBy','replaces','replacementId','adjustmentId'],
   messages:['messageId','quoteId'],
@@ -229,6 +249,7 @@ function validateRecords(projectId,{records,snapshots}) {
     }
   }
   check(records.projects.length===1);
+  check(records.memories.every(m=>approvedMemory(m) && !Object.hasOwn(m,'original')),'交接包中不能包含个人记忆的未确认内容');
   function linked(key,id) {
     check(ids.get(key).has(id),'项目快照存在缺失或跨项目引用（'+key+'）');
   }
@@ -255,12 +276,158 @@ function validateRecords(projectId,{records,snapshots}) {
       Number.isSafeInteger(Number(worker.employeeNo)) && !numbers.has(worker.employeeNo),'员工工号无效或冲突');
     numbers.add(worker.employeeNo);
   }
+  const rooms=new Map(records.meetings.map(m=>[m.id,m]));
+  const topics=new Map(records.meetings.filter(m=>m.mode==='topic').map(m=>[m.id,m]));
+  const runsById=new Map(records.runs.map(r=>[r.id,r]));
+  const workReferences=new Set(records.runs.map(r=>r.workEntryId).filter(Boolean));
+  const workSources=new Map();
+  const outcomeIds=new Set();
+  function received(ids) {
+    // A recipient can keep a historical receipt after an outcome is revoked
+    // or replaced. It must never cause the earlier outcome to be restored.
+    if(ids!==undefined) check(Array.isArray(ids) && new Set(ids).size===ids.length &&
+      ids.every(id=>identifier(id)),'协作回流接收记录无效');
+  }
+  function validateOutcomes(topic) {
+    check(topic.mode==='topic' && Array.isArray(topic.outcomes),'协作回流记录无效');
+    const sources=new Set();
+    const summary=s=>typeof s==='string' && s.length<=1600;
+    for(const item of topic.outcomes) {
+      check(object(item) && identifier(item.id) && !outcomeIds.has(item.id) &&
+        typeof item.title==='string' && summary(item.summary) && summary(item.shared) &&
+        typeof item.createdAt==='string' && Number.isFinite(Date.parse(item.createdAt)) &&
+        (item.anchorId==='' || identifier(item.anchorId)) && Array.isArray(item.workers),'协作回流记录无效');
+      const source=rooms.get(item.roomId);
+      // A subsequent split may move the anchor, and a completed task can be
+      // reopened while its last accepted outcome remains in the topic.
+      check(source?.mode==='collaboration' && source.sourceTopicId===topic.id && !sources.has(source.id),
+        '协作回流来源无效或重复');
+      outcomeIds.add(item.id);
+      sources.add(source.id);
+      const entries=new Map((source.entries||[]).map(e=>[e.id,e]));
+      const participants=new Set();
+      for(const w of item.workers) {
+        const entry=entries.get(w?.entryId);
+        check(object(w) && w.workerId && !participants.has(w.workerId) && summary(w.summary) &&
+          (w.workId===undefined || uuid(w.workId)) &&
+          Array.isArray(w.files) && w.files.length<=32 && w.files.every(portable) &&
+          identifier(w.entryId) && entry?.role==='worker' && entry.workerId===w.workerId,
+          '协作回流的员工、消息或文件无效');
+        participants.add(w.workerId);
+      }
+    }
+  }
   for (const room of records.meetings) {
     for (const id of Object.keys(room.reviews || {})) linked('workers',id);
     for (const {from,to} of room.transfers || []) { linked('workers',from); linked('workers',to); }
-    if (room.mode==='collaboration') check(object(room.threads));
+    if(room.outcomes!==undefined) validateOutcomes(room);
+    if(room.autoWork!==undefined) check(room.autoWork===true && room.mode==='collaboration' &&
+      room.topicHandoff===true && topics.has(room.sourceTopicId),'自动分工的协作来源无效');
+    if(room.continueRoomId!==undefined || room.continueWorkers!==undefined) {
+      const prior=rooms.get(room.continueRoomId);
+      if(room.continueRoomId!==undefined || !room.autoWork)
+        check(room.mode==='collaboration' && prior?.mode==='collaboration' && prior.id!==room.id &&
+          topics.has(room.sourceTopicId) && room.sourceTopicId===prior.sourceTopicId,'继续修改的协作来源无效');
+      const workers=room.continueWorkers;
+      if(workers!==undefined) check(Array.isArray(workers) && workers.every(w=>object(w) && w.workerId &&
+        (w.workId===undefined || uuid(w.workId)) && (w.fresh===undefined || typeof w.fresh==='boolean') &&
+        typeof w.context==='string' && w.context.length<=6000) &&
+        new Set(workers.map(w=>w.workerId)).size===workers.length,'继续修改的员工交接背景无效');
+    }
+    if (room.mode==='collaboration') {
+      check(object(room.threads));
+      if(room.corrections!==undefined) check(room.topicHandoff && Array.isArray(room.corrections) &&
+        room.corrections.every(c=>object(c) && identifier(c.workerId) && typeof c.unchanged==='boolean' &&
+          typeof c.target==='string' && c.target.length<=150),'协作纠正记录无效');
+      if(room.topicHandoff!==undefined) check(room.topicHandoff===true && topics.has(room.sourceTopicId),'话题交接来源无效');
+      // Acceptance can later be withdrawn or superseded. The employee's
+      // original delivery remains a historical reference in that case.
+      if(workReferences.size) for(const e of room.entries||[]) {
+        if(e.role==='worker' && workReferences.has(e.id))
+          workSources.set(e.id,{topicId:room.sourceTopicId,workerId:e.workerId});
+      }
+      if(room.sourceContext!==undefined) check(typeof room.sourceContext==='string' && room.sourceContext.length<=6000,'协作背景无效');
+      if(room.mentions!==undefined) {
+        check(Array.isArray(room.mentions) && room.mentions.every(m=>object(m) && m.workerId &&
+          typeof m.label==='string' && m.label.trim()) &&
+          new Set(room.mentions.map(m=>m.workerId)).size===room.mentions.length,'协作点名记录无效');
+      }
+    }
+    if (room.mode==='topic') {
+      check(room.readOnly===undefined || typeof room.readOnly==='boolean','话题只读锁状态无效');
+      // A split copies or moves both sides of the exchange without changing
+      // the original run's room. Nested explorations may inherit them again.
+      let origin=room;
+      const seen=new Set();
+      while(origin?.exploration && !seen.has(origin.id)) {
+        seen.add(origin.id);
+        origin=topics.get(origin.sourceTopicId);
+      }
+      for(const q of room.entries||[]) {
+        received(q.outcomeIds);
+        if(q.workId!==undefined) {
+          const r=runsById.get(q.runId);
+          check(uuid(q.workId) && r?.workId===q.workId && r.workerId===q.workerId && r.roomId===origin?.id &&
+            (q.role==='user' || (q.role==='worker' && r.status==='completed')),'话题工作消息与员工任务不匹配');
+          if(q.role==='worker' && workReferences.has(q.id))
+            workSources.set(q.id,{topicId:r.roomId,workerId:q.workerId,workId:q.workId,runId:r.id});
+        }
+        if(!q.discussion) continue;
+        check(q.role==='user' && typeof q.id==='string' && q.id && Array.isArray(q.memberIds) &&
+          Array.isArray(q.runIds) && q.memberIds.length>=2 && q.memberIds.length===q.runIds.length &&
+          new Set(q.memberIds).size===q.memberIds.length && q.runIds.every((id,i)=>{
+            const r=runsById.get(id);
+            return r?.discussionId===q.id && r.workerId===q.memberIds[i];
+          }),'多人讨论的点名与回复记录不一致');
+      }
+    }
   }
-  for (const run of records.runs) linked('workers',run.workerId);
+  for (const run of records.runs) {
+    linked('workers',run.workerId);
+    const topic=topics.get(run.roomId);
+    if(run.undoable!==undefined || run.undone!==undefined || run.undoBatch!==undefined) {
+      const room=rooms.get(run.roomId);
+      check(run.undoable===true && (run.undone===undefined || run.undone===true) && room &&
+        (run.workTarget===undefined || typeof run.workTarget==='string' && run.workTarget.length<=150) &&
+        run.roomRole==='worker' && ['room-work','art'].includes(run.kind) && !run.projectChat && !run.sandboxId &&
+        run.taskId===room.taskId && (topic?run.topicRun===true && !topic.exploration && run.undoBatch===undefined:
+          room.topicHandoff===true && identifier(run.undoBatch)),'工作撤销记录无效');
+    }
+    received(run.outcomeIds);
+    received(run.inheritedOutcomeIds);
+    if(run.workId!==undefined || run.workTitle!==undefined || run.workEntryId!==undefined || run.workDiscussion!==undefined) {
+      check(topic && !topic.exploration && run.topicRun===true && run.scope==='topic' &&
+        run.kind==='room-work' && run.roomRole==='worker' && run.taskId===topic.taskId &&
+        !run.projectChat && !run.exploration && !run.sandboxId &&
+        uuid(run.workId) && typeof run.workTitle==='string' && run.workTitle.trim() && run.workTitle.length<=150 &&
+        (run.workDiscussion===undefined || typeof run.workDiscussion==='boolean'),'话题工作计划无效');
+      if(run.workEntryId!==undefined) {
+        const source=workSources.get(run.workEntryId);
+        check(!run.workDiscussion && uuid(run.workEntryId) && source?.topicId===topic.id &&
+          source.workerId===run.workerId && source.runId!==run.id &&
+          (!source.workId || source.workId===run.workId),'话题工作引用的员工交付无效');
+      }
+    }
+    if(run.discussionId!==undefined) {
+      check(typeof run.discussionId==='string' && run.discussionId && topic && run.topicRun && run.directMember &&
+        run.kind==='room-work' && run.taskId===topic.taskId && run.projectChat===true && !run.shared && !run.isolated,
+        '多人讨论的只读状态无效');
+      // Split topics may inherit completed turns. Only queued turns still
+      // need a matching active question in their original topic.
+      if(run.status==='queued') check(topic.activeRunIds?.includes(run.id) &&
+        topic.entries?.slice(topic.cut||0).some(q=>q.discussion && q.id===run.discussionId && q.runIds.includes(run.id)),
+        '待回答的多人讨论已失效');
+    }
+    if(topic?.readOnly && run.status==='queued')
+      check(run.projectChat===true && !run.shared && !run.isolated,'只读话题中不能有排队的写入任务');
+    if(run.readWorkspace!==undefined) {
+      const scope=run.readWorkspace;
+      check(topic && run.topicRun && run.engine==='codex' && run.projectChat===true && !run.shared && !run.isolated &&
+        (scope==='exploration' ? topic.exploration && run.exploration && run.sandboxId===topic.id :
+          ['shared','personal'].includes(scope) && !run.sandboxId && !run.exploration && !topic.exploration),
+        '话题只读工作区标记无效');
+    }
+  }
   const hashes=new Map(), seen=new Set();
   function blob(entry) {
     check(object(entry) && validFile(entry) && (!hashes.has(entry.hash) || hashes.get(entry.hash)===entry.size),
@@ -397,6 +564,27 @@ function scanProject(store,projectId,destination,metadata) {
     if(records.records.workers.some(w=>!w.dismissedAt && (!['codex','gemini','deepseek'].includes(w.engine) ||
       w.engine==='gemini' && w.model==='gemini-helium'))) metadata.minimumStudioVersion='0.2.2';
     if(records.records.projects.some(p=>p.taskTree)||records.records.meetings.some(m=>m.memberIds)) metadata.minimumStudioVersion='0.3.0';
+    if(records.records.meetings.some(m=>m.mode==='topic')) metadata.minimumStudioVersion='2.0.0-preview.1';
+    if(records.records.meetings.some(m=>m.sandbox)) metadata.minimumStudioVersion='2.0.0-preview.2';
+    if(records.records.meetings.some(m=>m.mode==='topic' && m.readOnly) || records.records.runs.some(r=>r.readWorkspace))
+      metadata.minimumStudioVersion='2.0.0-preview.3';
+    if(records.records.artifacts.some(a=>a.preview)) metadata.minimumStudioVersion='2.0.0-preview.4';
+    if(records.records.meetings.some(m=>m.mode==='collaboration' && (m.mentions?.length || m.sourceContext)))
+      metadata.minimumStudioVersion='2.0.0-preview.5';
+    if(records.records.runs.some(r=>r.discussionId))
+      metadata.minimumStudioVersion='2.0.0-preview.6';
+    if(records.records.meetings.some(m=>m.topicHandoff))
+      metadata.minimumStudioVersion='2.0.0-preview.7';
+    if(records.records.meetings.some(m=>m.outcomes?.length || m.continueRoomId ||
+      m.mode==='topic' && m.entries?.some(e=>e.outcomeIds?.length)) ||
+      records.records.runs.some(r=>r.outcomeIds?.length || r.inheritedOutcomeIds?.length))
+      metadata.minimumStudioVersion='2.0.0-preview.8';
+    if(records.records.runs.some(r=>r.workId) || records.records.meetings.some(m=>m.autoWork ||
+      m.continueWorkers?.some(w=>w.workId || w.fresh!==undefined) ||
+      m.outcomes?.some(o=>o.workers?.some(w=>w.workId))))
+      metadata.minimumStudioVersion='2.0.0-preview.9';
+    if(records.records.runs.some(r=>r.undoable||r.undone))
+      metadata.minimumStudioVersion='2.0.0-preview.10';
   }
   return runFileJob({projectId,metadata,records,workspace:store.projectDir(projectId),
     destination,blobDirectory:destination && store.transfer.blobs()}).then(result=>({...result,metadata}));
@@ -438,9 +626,37 @@ function localize(data,prior,target) {
     if (worker.engine==='codex') worker.computerUseAutoApprove ??= false;
     workers.set(worker.id,worker);
   }
+  if (prior?.records.memories.length) {
+    const incoming=new Map(records.memories.map(m=>[m.id,m]));
+    const runs=new Map(records.runs.map(r=>[r.id,r]));
+    const topics=new Map(records.meetings.filter(m=>m.mode==='topic').map(m=>[m.id,m]));
+    for (const local of prior.records.memories) {
+      const run=runs.get(local.runId);
+      if (local.deleted || !workers.has(local.workerId) || (local.runId && run?.workerId!==local.workerId)) continue;
+      const current=incoming.get(local.id);
+      if (!approvedMemory(local)) {
+        if (current) continue;
+        // A split on the other device cannot revoke proposals it never received.
+        // Mirror that decision here, only for turns removed from the source topic.
+        const origin=run?.topicRun && topics.get(run.roomId);
+        if (local.status==='pending' && origin && !origin.runIds.includes(run.id)) {
+          const child=records.meetings.find(m=>m.exploration && m.sourceTopicId===origin.id && m.runIds?.includes(run.id));
+          if (child) {
+            records.memories.push({...local,status:'rejected',reviewedBy:'split',reviewedAt:child.createdAt});
+            continue;
+          }
+        }
+        records.memories.push(local);
+      } else if (local.original && current && !current.deleted && current.workerId===local.workerId && current.runId===local.runId) {
+        current.original=local.original;
+      }
+    }
+  }
+  const handoffs=new Set(records.meetings.filter(m=>m.topicHandoff).map(m=>m.id));
   for (const run of records.runs) {
-    if (['codex','gemini'].includes(run.engine)) run.terminalSandbox=workers.get(run.workerId).terminalSandbox!==false;
-    else if(workers.get(run.workerId).cliWorkspace===true && ['work','handoff','room-work','room-review'].includes(run.kind)) run.cliWorkspace=true;
+    if (['codex','gemini'].includes(run.engine)) run.terminalSandbox=!!run.projectChat||!!run.sandboxId||
+      (run.engine==='codex'&&(!!run.workId||handoffs.has(run.roomId)))||workers.get(run.workerId).terminalSandbox!==false;
+    else if(!run.projectChat && workers.get(run.workerId).cliWorkspace===true && ['work','handoff','room-work','room-review'].includes(run.kind)) run.cliWorkspace=true;
   }
 }
 

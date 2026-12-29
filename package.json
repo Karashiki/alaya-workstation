@@ -1,10 +1,11 @@
 {
   "name": "alaya",
-  "version": "0.4.2",
+  "version": "2.0.0-preview.12",
   "private": true,
   "type": "module",
   "engines": {"node": ">=24"},
   "scripts": {
+    "preview": "node preview.mjs",
     "start": "node server.mjs",
     "test": "node --test tests/*.test.mjs",
     "release:build": "node release/build-release.mjs",

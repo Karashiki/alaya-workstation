@@ -1,0 +1,64 @@
+// Optional browser test. All review records and the workstation are temporary.
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {mkdtemp,realpath,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {dirname,join} from 'node:path';
+import {createServer} from '../server.mjs';
+
+const {chromium}=createRequire(import.meta.url)(process.env.ALAYA_PLAYWRIGHT_PATH || 'playwright');
+const root=await realpath(tmpdir()), dataDir=await mkdtemp(join(root,'alaya-memory-'));
+process.env.CODEX_HOME=dataDir;
+process.env.CODEX_BIN=join(dataDir,'no-cli');
+const app=createServer({dataDir,availability:()=>({codex:true}),agent:async()=>assert.fail('不应调用模型')});
+let browser;
+try {
+  const p=app.studio.action({action:'project.create',name:'测试项目',pm:{name:'林',engine:'codex'}});
+  const fields={projectId:p.id,workerId:p.pmId,source:'auto',kind:'lesson',status:'pending'};
+  const suggestion=app.store.add('memories',{...fields,title:'检查窄屏',content:'先做竖屏检查。'});
+  app.store.add('memories',{...fields,workerId:'removed',title:'旧员工的建议',content:'旧记录'});
+  await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
+  browser=await chromium.launch({headless:true,executablePath:process.env.ALAYA_BROWSER,chromiumSandbox:true});
+  const page=await browser.newPage({viewport:{width:360,height:760}});
+  const errors=[];
+  page.setDefaultTimeout(10000);
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.goto('http://127.0.0.1:'+app.server.address().port);
+  const dialog=page.locator('dialog[open]');
+  const click=(action,scope=dialog)=>scope.locator('[data-action="'+action+'"]').first().click();
+  const submit=()=>dialog.locator('[type=submit]').click();
+  const pending=dialog.locator('.memory-group[data-status=pending]');
+  await click('project-settings',page);
+  const name=dialog.locator('[name=name]');
+  await name.fill('未保存的项目名');
+  await click('project-memories');
+  await pending.getByText('检查窄屏').waitFor();
+  assert.equal(await pending.locator('[data-count]').innerText(),'2');
+  assert.equal(await pending.locator('[data-action=memory-share]').count(),0);
+  assert.equal(await pending.locator('[data-action=memory-review]').count(),1);
+  assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await click('memory-review',pending);
+  await dialog.locator('[name=content]').fill('检查 360 像素下的布局。');
+  await submit();
+  const live=dialog.locator('.memory-group[data-status=approved]');
+  await live.getByText('检查 360 像素下的布局。').waitFor();
+  await live.locator('summary').click();
+  await live.getByText('先做竖屏检查。').waitFor();
+  assert.equal(app.store.get('memories',suggestion.id).status,'approved');
+  await click('memory-reject',pending);
+  await submit();
+  await dialog.locator('.memory-group[data-status=rejected]').waitFor();
+  assert.equal(await pending.count(),0);
+  await click('project-settings');
+  assert.equal(await name.inputValue(),'未保存的项目名');
+  await click('modal-close');
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(app.store.get('projects',p.id).name,p.name);
+  assert.deepEqual(errors,[]);
+  console.log('员工记忆的手机端审批、原稿查看、离职记录与项目设置草稿保留均通过。');
+} finally {
+  await browser?.close();
+  await app.close();
+  assert.equal(dirname(await realpath(dataDir)),root);
+  await rm(dataDir,{recursive:true,force:true});
+}
