@@ -98,7 +98,7 @@ test('交接保留话题只读锁，接收端放宽过的本机权限不会覆�
   a.patch('runs',prior.id,{...common,projectChat:false,externalTools:true});
   a.patch('runs',queued.id,{...common,projectChat:true,shared:false,readWorkspace:'shared',terminalSandbox:true});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.3');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   const index=join(dir,'state','snapshot.json'),original=text(index);
   assert.doesNotMatch(original,/machine-only|terminalSandbox|externalTools/);
   await importProject(b,id,dir,digest);
@@ -134,7 +134,7 @@ test('对话预览图以独立附件随项目交接，接收后不写入工程',
   const room=a.add('meetings',{projectId:id,mode:'topic',readOnly:true,threads:{},runIds:[],
     entries:[{role:'worker',text:'预览',workerId:worker.id,artifactIds:[image.id]}]});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.4');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   await importProject(b,id,dir,digest);
   assert.deepEqual(b.get('meetings',room.id).entries[0].artifactIds,[image.id]);
   assert.ok(b.get('artifacts',image.id).preview);
@@ -153,7 +153,7 @@ test('多人点名的分工和交接背景随协作迁移，换机后仍能按 I
   const room=a.add('meetings',{projectId:id,mode:'collaboration',sourceTopicId:source.id,revision:1,threads:{},
     memberIds:people.map(w=>w.id),mentions,sourceContext:'按已确认的第一版方案执行',runIds:[]});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.5');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   await importProject(b,id,dir,digest);
   const copy=b.get('meetings',room.id);
   assert.deepEqual(copy.mentions,mentions);
@@ -174,7 +174,7 @@ test('多人意见交接后保留每人的只读权限、排队状态和探索�
   a.patch('runs',first.id,common);
   a.patch('runs',later.id,{...common,workerId:peer.id});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.6');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   await importProject(b,id,dir,digest);
   const copy=b.get('meetings',room.id);
   assert.deepEqual(copy.activeRunIds,[later.id]);
@@ -210,7 +210,7 @@ test('跨机交接移除原生分支、未见的本机消息及外部工具许�
     topicForks:[{workerId:worker.id,threadId:'private-parent',turnId:'private-turn',delta:'private-delta'}]});
   a.patch('runs',queued.id,{roomId:room.id,kind:'room-work',prompt:'已确认的公开方案',terminalSandbox:true});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.7');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   const index=join(dir,'state','snapshot.json'),raw=text(index);
   assert.doesNotMatch(raw,/private-parent|private-turn|private-delta|topicForks|externalTools/);
   await importProject(b,id,dir,digest);
@@ -256,7 +256,7 @@ test('跨端保留已验收的协作回流与继续修改的每人背景，协�
   local.workers[0].files.push('.env.local','.git/config');
   a.patch('meetings',topic.id,{outcomes:[local]});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.8');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   const raw=text(join(dir,'state','snapshot.json'));
   assert.doesNotMatch(raw,/local-room-thread|local-turn|nativeTurn|local-delta|\.env\.local|\.git\/config/);
   assert.equal(a.get('meetings',source.id).entries[0].nativeTurn.turnId,'local-turn');
@@ -277,25 +277,25 @@ test('撤销回流后不恢复旧结论，历史接收记录和继续修改分�
   const {a,b,id,root,topic,received,continuation,outcomeIds,result}=outcomeFixture(t);
   const minimum=async name=>(await exportProject(a,id,join(root,name))).metadata.minimumStudioVersion;
   a.patch('meetings',topic.id,{outcomes:[]});
-  assert.equal(await minimum('revoked'),'2.0.0-preview.8');
+  assert.equal(await minimum('revoked'),'0.5.0');
   await importProject(b,id,join(root,'revoked'));
   assert.deepEqual(b.get('meetings',topic.id).outcomes,[]);
   assert.deepEqual(b.get('runs',received.id).outcomeIds,outcomeIds);
   a.patch('meetings',topic.id,{entries:[]});
   a.patch('runs',received.id,{outcomeIds:[],inheritedOutcomeIds:[]});
-  assert.equal(await minimum('continuation'),'2.0.0-preview.8');
+  assert.equal(await minimum('continuation'),'0.5.0');
   a.patch('meetings',continuation.id,{continueRoomId:undefined,continueWorkers:undefined});
   a.patch('runs',received.id,{outcomeIds});
-  assert.equal(await minimum('run-receipt'),'2.0.0-preview.8');
+  assert.equal(await minimum('run-receipt'),'0.5.0');
   a.patch('runs',received.id,{outcomeIds:[],inheritedOutcomeIds:outcomeIds});
-  assert.equal(await minimum('inherited-receipt'),'2.0.0-preview.8');
+  assert.equal(await minimum('inherited-receipt'),'0.5.0');
   a.patch('runs',received.id,{inheritedOutcomeIds:[]});
   a.patch('meetings',topic.id,{entries:topic.entries});
-  assert.equal(await minimum('entry-receipt'),'2.0.0-preview.8');
+  assert.equal(await minimum('entry-receipt'),'0.5.0');
   a.patch('meetings',topic.id,{entries:[]});
-  assert.equal(await minimum('empty'),'2.0.0-preview.7');
+  assert.equal(await minimum('empty'),'0.5.0');
   a.patch('meetings',topic.id,{outcomes:[{...result,anchorId:''}]});
-  assert.equal(await minimum('outcomes-only'),'2.0.0-preview.8');
+  assert.equal(await minimum('outcomes-only'),'0.5.0');
 });
 
 test('拒绝跨话题、错误员工消息或混入本机原生回合的协作回流与继续修改记录',async t=>{
@@ -359,7 +359,7 @@ test('交接保留撤销状态，移除本机快照凭证，拒绝导入伪造�
   a.patch('runs',first.id,{undoable:true,undone:true,undoProof:'local-proof',workTarget:'菜单',
     undoRebases:[{proof:'local-edits'}]});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.10');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   const index=join(dir,'state','snapshot.json'),raw=text(index);
   assert.doesNotMatch(raw,/local-proof|local-edits|undoProof|undoRebases/);
   for(const fields of [{undoProof:'a'.repeat(64)},{undoRebases:[{proof:'x'}]}]) {
@@ -377,7 +377,7 @@ test('交接保留撤销状态，移除本机快照凭证，拒绝导入伪造�
 test('单人工作跨端保留拆分和已撤销的历史引用，本机切点不迁移，接收端强制工作区沙箱',async t=>{
   const {a,b,id,dir,root,worker,topic,child,first,next,queued,workId,reply,question}=workFixture(t);
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.9');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   assert.doesNotMatch(text(join(dir,'state','snapshot.json')),/private-|nativeTurn|branchFrom|codexThreadId|terminalSandbox/);
   await importProject(b,id,dir,digest);
   assert.deepEqual(b.get('meetings',topic.id).entries,[question]);
@@ -434,7 +434,7 @@ test('多人自动分工可分别沿用工作或从头开始，跨端继续保�
   const continueWorkers=[{workerId:worker.id,context:'本人交付：菜单',workId},{workerId:peer.id,context:'',fresh:true}];
   a.patch('meetings',continuation.id,{autoWork:true,continueRoomId:undefined,continueWorkers});
   const {metadata,digest}=await exportProject(a,id,dir);
-  assert.equal(metadata.minimumStudioVersion,'2.0.0-preview.9');
+  assert.equal(metadata.minimumStudioVersion,'0.5.0');
   await importProject(b,id,dir,digest);
   const copy=b.get('meetings',continuation.id);
   assert.equal(copy.autoWork,true);
@@ -453,12 +453,12 @@ test('多人自动分工可分别沿用工作或从头开始，跨端继续保�
     await assert.rejects(importProject(b,id,dir),/自动分工|继续修改/);
   }
   a.patch('meetings',continuation.id,{continueWorkers:undefined});
-  assert.equal((await exportProject(a,id,join(root,'auto-only'))).metadata.minimumStudioVersion,'2.0.0-preview.9');
+  assert.equal((await exportProject(a,id,join(root,'auto-only'))).metadata.minimumStudioVersion,'0.5.0');
   a.patch('meetings',continuation.id,{autoWork:undefined});
   result.workers[0].workId=workId;
   a.patch('meetings',topic.id,{outcomes:[result]});
   const returned=join(root,'accepted'),saved=await exportProject(a,id,returned);
-  assert.equal(saved.metadata.minimumStudioVersion,'2.0.0-preview.9');
+  assert.equal(saved.metadata.minimumStudioVersion,'0.5.0');
   await importProject(b,id,returned,saved.digest);
   assert.equal(b.get('meetings',topic.id).outcomes[0].workers[0].workId,workId);
   result.workers[0].workId='invalid';
@@ -470,15 +470,15 @@ test('交接最低版本按需提升，旧话题及仅有探索工作区的记�
   const {a,b,id,worker,root}=fixture(t);
   const room=a.add('meetings',{projectId:id,mode:'topic',threads:{},runIds:[]});
   const minimum=async name=>(await exportProject(a,id,join(root,name))).metadata.minimumStudioVersion;
-  assert.equal(await minimum('legacy'),'2.0.0-preview.1');
+  assert.equal(await minimum('legacy'),'0.5.0');
   a.patch('meetings',room.id,{readOnly:true});
-  assert.equal(await minimum('locked'),'2.0.0-preview.3');
+  assert.equal(await minimum('locked'),'0.5.0');
   a.patch('meetings',room.id,{readOnly:false,exploration:true,sandbox:{status:'merged'}});
-  assert.equal(await minimum('unlocked'),'2.0.0-preview.2');
+  assert.equal(await minimum('unlocked'),'0.5.0');
   const old=a.add('runs',{projectId:id,workerId:worker.id,roomId:room.id,topicRun:true,kind:'room-work',status:'completed',
     engine:'codex',projectChat:true,shared:false,exploration:true,sandboxId:room.id,readWorkspace:'exploration'});
   a.patch('meetings',room.id,{runIds:[old.id]});
-  assert.equal(await minimum('history'),'2.0.0-preview.3');
+  assert.equal(await minimum('history'),'0.5.0');
   await importProject(b,id,join(root,'history'));
   assert.equal(b.get('meetings',room.id).readOnly,false);
   assert.equal(b.get('runs',old.id).readWorkspace,'exploration');

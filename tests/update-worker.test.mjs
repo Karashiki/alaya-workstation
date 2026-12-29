@@ -36,10 +36,10 @@ const server=[
   "}"
 ].join('\n');
 
-async function fixture(t,{badHealth=false,nextFormat=1}={}) {
+async function fixture(t,{badHealth=false,nextFormat=1,from='0.2.0',to='0.3.1'}={}) {
   const tmp=realpathSync.native(mkdtempSync(join(tmpdir(),'alaya-worker-')));
   const root=join(tmp,'原工作站 & 用户设置'),dataDir=join(tmp,'用户数据');
-  const jobDir=join(tmp,'alaya-online-123abc'),bundle=join(jobDir,'Alaya-Update-Windows-0.3.1'),source=join(bundle,'program');
+  const jobDir=join(tmp,'alaya-online-123abc'),bundle=join(jobDir,'Alaya-Update-Windows-'+to),source=join(bundle,'program');
   const resultPath=join(dataDir,'Updates','result.json');
   const portFinder=createServer();
   portFinder.listen(0,'127.0.0.1');
@@ -61,12 +61,13 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
   const project=store.createProject('原项目');
   const queued=store.add('runs',{projectId:project.id,status:'queued'});
   store.close();
-  // Simulate an existing installation from before local tool grants.
+  // Model the tables present on the old installation before the new store opens.
   function changeFixture(sql) {
     const sqlite=new DatabaseSync(join(dataDir,'studio.sqlite'));
     try { sqlite.exec(sql); } finally { sqlite.close(); }
   }
-  changeFixture('DROP TABLE local_tool_permissions');
+  if(from==='0.2.0') changeFixture('DROP TABLE local_tool_permissions');
+  changeFixture('DROP TABLE local_explorations');
   mkdirSync(join(dataDir,'GitSync'));
   writeFileSync(join(dataDir,'GitSync','bindings.json'),JSON.stringify({projects:[
     {projectId:project.id,holdQueue:true,last:{data:{projectId:project.id}}}
@@ -76,7 +77,7 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
     mkdirSync(join(folder,'public'),{recursive:true});
     const next=folder===source;
     const contents={
-      'package.json':JSON.stringify({name:'alaya',version:next?'0.3.1':'0.2.0',type:'module',
+      'package.json':JSON.stringify({name:'alaya',version:next?to:from,type:'module',
         ...(next?{}:{scripts:{test:'keep-me'},local:true})}),
       'public/index.html':next?'new UI':'old UI',
       'public/brand.svg':'<svg/>',
@@ -97,7 +98,7 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
       if(next) files[name]=sha(text);
     }
   }
-  const manifest=JSON.stringify({release:'0.3.1',files});
+  const manifest=JSON.stringify({release:to,files});
   const updater=read(join(home,'release','update.mjs')).replace('__MANIFEST_SHA256__',sha(manifest));
   writeFileSync(join(bundle,'manifest.json'),manifest);
   writeFileSync(join(bundle,'update.mjs'),updater);
@@ -110,8 +111,8 @@ async function fixture(t,{badHealth=false,nextFormat=1}={}) {
     copyFileSync(join(home,'update-worker.mjs'),worker);
     const parent=spawn(process.execPath,['-e','setTimeout(()=>{},160)'],{windowsHide:true,stdio:'ignore'});
     const job={root,dataDir,port,parentPid:parent.pid,resultPath,...(receipt?{
-      action:'rollback',fromVersion:'0.3.1',toVersion:'0.2.0',backupDir:receipt.backupDir,backupSha256:receipt.backupSha256
-    }:{action:'install',fromVersion:'0.2.0',toVersion:'0.3.1',bundle,updaterSha256:sha(updater)})};
+      action:'rollback',fromVersion:to,toVersion:from,backupDir:receipt.backupDir,backupSha256:receipt.backupSha256
+    }:{action:'install',fromVersion:from,toVersion:to,bundle,updaterSha256:sha(updater)})};
     writeFileSync(jobPath,JSON.stringify(job));
     const child=spawn(process.execPath,[worker,jobPath],{cwd:jobDir,env,windowsHide:true});
     let log='';
@@ -162,6 +163,19 @@ test('独立更新进程支持外部数据、冻结排队和原址回退，保�
     assert.equal(check.get('projects',project.id).name,'升级后更改');
     assert.equal(check.get('runs',queued.id).status,'queued');
   } finally {check.close();}
+});
+test('0.4.2 升级至 0.5.0 后仅新增结构一致的空探索表时可以回退',async t=>{
+  const {run,changeFixture,dataDir}=await fixture(t,{from:'0.4.2',to:'0.5.0'});
+  const receipt=await run();
+  changeFixture("INSERT INTO local_explorations VALUES ('id','project','{}',NULL,'{}')");
+  assert.match((await run(receipt,false)).error,/数据库结构/);
+  const db=new DatabaseSync(join(dataDir,'studio.sqlite'),{readOnly:true});
+  try {assert.equal(db.prepare('SELECT count(*) AS n FROM local_explorations').get().n,1);}
+  finally {db.close();}
+  changeFixture('DELETE FROM local_explorations; ALTER TABLE local_explorations ADD COLUMN unknown TEXT');
+  assert.match((await run(receipt,false)).error,/数据库结构/);
+  changeFixture('ALTER TABLE local_explorations DROP COLUMN unknown');
+  await run(receipt);
 });
 test('新版启动但健康检查错误时只关闭本次子进程，恢复并重新启动原程序',async t=>{
   const {run,root}=await fixture(t,{badHealth:true});

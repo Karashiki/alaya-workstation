@@ -564,27 +564,15 @@ function scanProject(store,projectId,destination,metadata) {
     if(records.records.workers.some(w=>!w.dismissedAt && (!['codex','gemini','deepseek'].includes(w.engine) ||
       w.engine==='gemini' && w.model==='gemini-helium'))) metadata.minimumStudioVersion='0.2.2';
     if(records.records.projects.some(p=>p.taskTree)||records.records.meetings.some(m=>m.memberIds)) metadata.minimumStudioVersion='0.3.0';
-    if(records.records.meetings.some(m=>m.mode==='topic')) metadata.minimumStudioVersion='2.0.0-preview.1';
-    if(records.records.meetings.some(m=>m.sandbox)) metadata.minimumStudioVersion='2.0.0-preview.2';
-    if(records.records.meetings.some(m=>m.mode==='topic' && m.readOnly) || records.records.runs.some(r=>r.readWorkspace))
-      metadata.minimumStudioVersion='2.0.0-preview.3';
-    if(records.records.artifacts.some(a=>a.preview)) metadata.minimumStudioVersion='2.0.0-preview.4';
-    if(records.records.meetings.some(m=>m.mode==='collaboration' && (m.mentions?.length || m.sourceContext)))
-      metadata.minimumStudioVersion='2.0.0-preview.5';
-    if(records.records.runs.some(r=>r.discussionId))
-      metadata.minimumStudioVersion='2.0.0-preview.6';
-    if(records.records.meetings.some(m=>m.topicHandoff))
-      metadata.minimumStudioVersion='2.0.0-preview.7';
-    if(records.records.meetings.some(m=>m.outcomes?.length || m.continueRoomId ||
-      m.mode==='topic' && m.entries?.some(e=>e.outcomeIds?.length)) ||
-      records.records.runs.some(r=>r.outcomeIds?.length || r.inheritedOutcomeIds?.length))
-      metadata.minimumStudioVersion='2.0.0-preview.8';
-    if(records.records.runs.some(r=>r.workId) || records.records.meetings.some(m=>m.autoWork ||
-      m.continueWorkers?.some(w=>w.workId || w.fresh!==undefined) ||
-      m.outcomes?.some(o=>o.workers?.some(w=>w.workId))))
-      metadata.minimumStudioVersion='2.0.0-preview.9';
-    if(records.records.runs.some(r=>r.undoable||r.undone))
-      metadata.minimumStudioVersion='2.0.0-preview.10';
+    // All project-topic features shipped together in 0.5.0. Some transfer
+    // records can survive removal of their source topic.
+    const {meetings,runs,artifacts}=records.records;
+    if(meetings.some(m=>m.mode==='topic' || m.sandbox || m.topicHandoff || m.autoWork ||
+      m.continueRoomId || m.outcomes?.length || m.continueWorkers?.some(w=>w.workId || w.fresh!==undefined) ||
+      (m.mode==='collaboration' && (m.mentions?.length || m.sourceContext))) ||
+      runs.some(r=>r.readWorkspace || r.discussionId || r.outcomeIds?.length || r.inheritedOutcomeIds?.length ||
+        r.workId || r.undoable || r.undone) || artifacts.some(a=>a.preview))
+      metadata.minimumStudioVersion='0.5.0';
   }
   return runFileJob({projectId,metadata,records,workspace:store.projectDir(projectId),
     destination,blobDirectory:destination && store.transfer.blobs()}).then(result=>({...result,metadata}));

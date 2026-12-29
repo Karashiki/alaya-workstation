@@ -43,6 +43,18 @@ test('允许无元数据的旧交接和同协议的新工作站，拒绝不兼�
   ]) assert.throws(()=>assertControl(record),{code:'INCOMPATIBLE_VERSION'});
 });
 
+test('0.5.0 可接管已知试用版的旧快照，保留原始版本与发布渠道排序',()=>{
+  const current={schema:HANDOFF_SCHEMA,...syncMetadata()};
+  const old={...current,studioVersion:'2.0.0-preview.12',minimumStudioVersion:'2.0.0-preview.10'};
+  const result=assertControl({...old,snapshot:old,request:current,owner:current});
+  assert.equal(result.studioVersion,old.studioVersion);
+  assert.equal(result.minimumStudioVersion,old.minimumStudioVersion);
+  assert.ok(compareVersions('2.0.0-preview.12','0.5.0')>0);
+  assert.equal(compatibility({...old,studioVersion:'2.0.0-preview.9'}).incompatible,true);
+  assert.equal(compatibility({...old,studioVersion:'2.0.0-preview.13',minimumStudioVersion:'2.0.0-preview.13'}).incompatible,true);
+  assert.throws(()=>assertControl({...current,minimumStudioVersion:'0.5.0',owner:old}),{code:'INCOMPATIBLE_VERSION'});
+});
+
 test('升级后能比对旧摘要，未知快照版本在修改项目文件和数据前被拦截',async t=>{
   const root=mkdtempSync(join(tmpdir(),'alaya-version-'));
   const a=createStore(join(root,'a')),b=createStore(join(root,'b'));

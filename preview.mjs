@@ -3,6 +3,7 @@
 import {existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync} from 'node:fs';
 import {isAbsolute, join} from 'node:path';
 import {runWorkstation} from './lifecycle.mjs';
+import {VERSION} from './version.mjs';
 
 function previewDirectory(stopOnly) {
   const local=process.env.LOCALAPPDATA;
@@ -30,7 +31,7 @@ try {
   if (!stopOnly && (!Number.isInteger(port) || port<1 || port>65535))
     throw Error('ALAYA_PREVIEW_PORT 应为 1 至 65535 之间的端口号。');
   const dir=previewDirectory(stopOnly);
-  console.log('Alaya 2.0 试用版 · '+dir);
+  console.log('Alaya v'+VERSION+' · 独立试用目录 '+dir);
   // Stop remains available while preview server modules are being replaced.
   const {createServer}=stopOnly ? {} : await import('./server.mjs');
   await runWorkstation({
@@ -40,7 +41,7 @@ try {
     open:({dataDir})=>createServer({dataDir})
   });
 } catch (error) {
-  console.error('Alaya 2.0 试用版：'+(error.code==='EADDRINUSE'
+  console.error('Alaya 独立试用启动器 · '+(error.code==='EADDRINUSE'
     ? '端口已占用，请设置其他 ALAYA_PREVIEW_PORT 后重试。'
     : error.message));
   process.exitCode=1;

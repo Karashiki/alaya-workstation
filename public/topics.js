@@ -33,7 +33,7 @@ const topicUI=(()=>{
   }
   function welcome() {
     return `<section class="topic-welcome">
-      <div><div class="eyebrow">ALAYA &nbsp; / &nbsp; 2.0 PREVIEW</div>
+      <div><div class="eyebrow">ALAYA &nbsp; / &nbsp; 项目工作站</div>
       <h1>从一个项目开始</h1>
       <p>选一位主 AI 一起推进工作。需要第二种意见时，可以随时邀请同事，也可以把新方向拆出去单独探索。</p>
       <div class="actions">${button('project-new','＋ 新建项目','','primary')}${button('sync-join','接入已有项目','','quiet')}</div></div>

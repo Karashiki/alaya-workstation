@@ -51,6 +51,13 @@ export function syncMetadata() {
 const fields=Object.keys(syncMetadata());
 const validNumber=n=>Number.isSafeInteger(n) && n>0;
 
+// These project snapshots predate the final 0.5.0 version number. Preserve
+// their serialized metadata and ordering without changing release SemVer.
+function handoffVersion(value) {
+  return /^2\.0\.0-preview\.(?:[1-9]|1[0-2])$/.test(value) ? value.replace('2.0.0-', '0.5.0-') : value;
+}
+const compareHandoff=(a,b)=>compareVersions(handoffVersion(a),handoffVersion(b));
+
 // A missing *group* of metadata identifies a legacy envelope. A partial group
 // is malformed and must not fall back to the permissive legacy defaults.
 export function compatibility(record={},schema=record?.schema,minimum=MINIMUM_STUDIO_VERSION) {
@@ -65,9 +72,9 @@ export function compatibility(record={},schema=record?.schema,minimum=MINIMUM_ST
   else if(!studioVersion || !minimumStudioVersion || !dataVersion || !syncVersion) error='交接版本信息不完整或无效';
   else if(syncVersion!==SYNC_VERSION) error='交接协议版本不兼容（项目 '+syncVersion+'，本机 '+SYNC_VERSION+'）';
   else if(dataVersion!==DATA_VERSION) error='项目数据版本不兼容（项目 '+dataVersion+'，本机 '+DATA_VERSION+'）';
-  else if(compareVersions(VERSION,minimumStudioVersion)<0) error='项目需要工作站 '+minimumStudioVersion+' 或更高版本，本机为 '+VERSION;
-  else if(compareVersions(studioVersion,minimumStudioVersion)<0) error='来源工作站版本低于项目要求';
-  else if(compareVersions(studioVersion,minimum)<0) error='来源工作站版本过旧，至少需要 '+minimum;
+  else if(compareHandoff(VERSION,minimumStudioVersion)<0) error='项目需要工作站 '+minimumStudioVersion+' 或更高版本，本机为 '+VERSION;
+  else if(compareHandoff(studioVersion,minimumStudioVersion)<0) error='来源工作站版本低于项目要求';
+  else if(compareHandoff(studioVersion,minimum)<0) error='来源工作站版本过旧，至少需要 '+minimum;
   return {studioVersion,minimumStudioVersion,dataVersion,syncVersion,incompatible:!!error,
     compatibilityError:error?error+'。请将两台工作站更新至兼容版本后重试。':''};
 }
@@ -82,7 +89,7 @@ export function assertCompatible(record,schema,minimum) {
 export function assertControl(data) {
   const info=assertCompatible(data,data?.schema??null);
   if(data.snapshot) assertCompatible(data.snapshot);
-  const minimum=compareVersions(info.minimumStudioVersion,MINIMUM_STUDIO_VERSION)>0 ?
+  const minimum=compareHandoff(info.minimumStudioVersion,MINIMUM_STUDIO_VERSION)>0 ?
     info.minimumStudioVersion:MINIMUM_STUDIO_VERSION;
   if(data.owner) assertCompatible(data.owner,undefined,minimum);
   if(data.request) assertCompatible(data.request,undefined,minimum);

@@ -6,8 +6,8 @@
 
 | 场景 | 使用位置 | 操作 |
 | --- | --- | --- |
-| 首次安装 Alaya | [Alaya-Windows-0.4.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Windows-0.4.2.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
-| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.4.2.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Update-Windows-0.4.2.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
+| 首次安装 Alaya | [Alaya-Windows-0.5.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.5.0/Alaya-Windows-0.5.0.zip) | 完整解压，在 `Alaya/` 中双击 `start.cmd` |
+| 旧版或 Alaya 0.2.0 安装版首次升级 | [Alaya-Update-Windows-0.5.0.zip](https://github.com/Karashiki/alaya-workstation/releases/download/v0.5.0/Alaya-Update-Windows-0.5.0.zip) | 解压到原工作站之外。等任务和交接结束，正常停服并完整备份，运行 `update.cmd`，选择原目录 |
 | 将 Alaya 0.2.1 及以后的安装版升级到更高版本 | 工作站设置 | 检查发行记录、确认下载并安装，重启后核对版本 |
 | 更新带 `.git` 的开发目录 | 工作站设置 | 检查当前分支的上游，核对提交，确认「拉取更新」后自动快进并重启 |
 | 交接某个项目 | 顶部「项目同步」 | 用独立的项目仓库和配对密钥，详情见 [README](../README.md#两台工作站交接同一项目) |
@@ -64,7 +64,7 @@
 
 ## 交接兼容性
 
-工作站的版本来自 `package.json`。交接兼容条件在 `version.mjs` 中维护。0.3.0 沿用交接协议 1、数据格式 1。使用任务成员名单或任务树的项目要求 0.3.0 或更高版本接管。使用新增驱动或 Gemini Helium 的在岗员工需要 0.2.2 或更高版本接管。其他项目的最低兼容工作站仍为 0.1.0。两台电脑无需使用完全相同的补丁版本。旧版完整缺失版本字段的第一版记录按 0.1.0 识别。缺少部分字段和未知格式都会被拒绝。
+工作站的版本来自 `package.json`。交接兼容条件在 `version.mjs` 中维护。0.5.0 沿用交接协议 1、数据格式 1。包含项目话题、探索、多人讨论和协作执行记录的交接需要 0.5.0 或更高版本。正式版可以读取已有试用版交接记录。使用任务成员名单或任务树的项目要求 0.3.0 或更高版本接管。使用新增驱动或 Gemini Helium 的在岗员工需要 0.2.2 或更高版本接管。其他项目的最低兼容工作站仍为 0.1.0。两台电脑无需使用完全相同的补丁版本。旧版完整缺失版本字段的第一版记录按 0.1.0 识别。缺少部分字段和未知格式都会被拒绝。
 
 申请、处理远程停止、保存和接管时校验交接记录与申请设备。接管也会校验下载的快照与索引。发现不兼容会阻止该次操作并提示所需版本，保留已在运行的任务和本机项目。更新对应设备后刷新项目同步状态。旧程序本身无法识别新增字段，建议两端均升级至 0.2.0 或更高版本，再启用远程停止。
 

@@ -1,6 +1,6 @@
 # Alaya 工作站
 
-**2.0 试用版** 请双击 `start-preview.cmd`，打开 [本机试用版](http://localhost:4327/)，新建项目。试用完毕用 `stop-preview.cmd` 停止。详见[独立启动和试用指南](docs/preview-launch.md)。
+**Alaya v0.5.0** · Windows 用户可下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.5.0/Alaya-Windows-0.5.0.zip)，解压后双击 `start.cmd`。此前通过 `start-preview.cmd` 创建的项目仍在[独立试用目录](docs/preview-launch.md)，请继续用该脚本打开。
 
 从「项目对话」开始，直接和主 AI 交流。输入 `@` 可临时点名一位或多位员工。多人点名时，切到「工程只读」可以[听取各自的意见](docs/preview-launch.md#在原话题听取多人意见)。在「正常工作」下写明各自的职责，点「发起协作」核对后即可[分配多人任务](docs/preview-launch.md#在一条消息里分配多人任务)。
 
@@ -28,10 +28,10 @@ Windows 双击 `start.cmd`，或在项目目录运行 `node server.mjs`。需要
 
 ## 工作站版本与更新
 
-当前版本为 **[Alaya 0.4.2](https://github.com/Karashiki/alaya-workstation/releases/tag/v0.4.2)**。官方程序仓库已公开，查询版本和下载更新无需登录 GitHub。
+当前版本为 **[Alaya 0.5.0](https://github.com/Karashiki/alaya-workstation/releases/tag/v0.5.0)**。官方程序仓库已公开，查询版本和下载更新无需登录 GitHub。
 
-- 新电脑请下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Windows-0.4.2.zip)，解压后双击 `Alaya/start.cmd`。
-- **旧版及 Alaya 0.2.0 安装版需手动更新一次。** 0.2.0 只能读取私有仓库。请下载[原址更新包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.4.2/Alaya-Update-Windows-0.4.2.zip)，解压到原工作站之外。等任务和交接结束，停服并备份后运行 `update.cmd`，选择原安装目录。
+- 新电脑请下载[新机安装包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.5.0/Alaya-Windows-0.5.0.zip)，解压后双击 `Alaya/start.cmd`。
+- **旧版及 Alaya 0.2.0 安装版需手动更新一次。** 0.2.0 只能读取私有仓库。请下载[原址更新包](https://github.com/Karashiki/alaya-workstation/releases/download/v0.5.0/Alaya-Update-Windows-0.5.0.zip)，解压到原工作站之外。等任务和交接结束，停服并备份后运行 `update.cmd`，选择原安装目录。
 - 从 0.2.1 起，Windows 安装版可在「工作站设置 → 检查更新」查看本机版本、最新 Git 标签和最新发行版。只有已发布且提供更新 ZIP 和对应签名的更高版本才可安装。
 - **Git 开发版**在同一入口检查当前分支的上游。确认「拉取更新」后，工作站只快进到指定提交并在原端口重启。版本号相同也能更新。有未提交修改或分支分叉时请先用 Git 处理。[旧源码首次启用方法](docs/workstation-updates.md#git-开发版更新)。
 

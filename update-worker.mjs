@@ -118,13 +118,19 @@ async function restore(job,receipt,current,previous,automatic=false) {
     const objects=db.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all();
     const fingerprint=rows=>sha(JSON.stringify([version,rows]));
     const schema=fingerprint(objects);
-    // 0.4.0 adds a device-only table ignored by earlier versions. Preserve it
-    // and require the rest of the schema to match the backup exactly.
+    // Preserve local tables. Only omit known additions from the comparison,
+    // and require every remaining schema object to match the original.
     const permissions=objects.find(o=>o.type==='table' && o.name==='local_tool_permissions');
-    const additive=permissions?.sql.replace(/\s+/g,' ').trim()===
-      'CREATE TABLE local_tool_permissions ( project TEXT NOT NULL, owner TEXT NOT NULL, file TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(project,owner,file) )' &&
-      fingerprint(objects.filter(o=>o!==permissions))===plan.schema;
-    check((schema===plan.schema || additive) && db.prepare('PRAGMA quick_check').get().quick_check==='ok',
+    const knownPermissions=permissions?.sql.replace(/\s+/g,' ').trim()===
+      'CREATE TABLE local_tool_permissions ( project TEXT NOT NULL, owner TEXT NOT NULL, file TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(project,owner,file) )';
+    const matches=rows=>fingerprint(rows)===plan.schema ||
+      (knownPermissions && fingerprint(rows.filter(o=>o!==permissions))===plan.schema);
+    // 0.5.0 creates this table even when no exploration was ever started.
+    const exploration=objects.find(o=>o.type==='table' && o.name==='local_explorations');
+    const compatible=matches(objects) || (exploration?.sql===
+      'CREATE TABLE local_explorations (id TEXT PRIMARY KEY, project TEXT NOT NULL, details TEXT NOT NULL, retired TEXT, baseline TEXT NOT NULL)' &&
+      !db.prepare('SELECT 1 FROM local_explorations LIMIT 1').get() && matches(objects.filter(o=>o!==exploration)));
+    check(compatible && db.prepare('PRAGMA quick_check').get().quick_check==='ok',
       '数据库结构发生变化或完整性检查失败，已阻止旧版打开当前数据。');
     check(!db.prepare("SELECT 1 FROM records WHERE collection='runs' AND json_extract(data,'$.status') IN ('running','waiting') LIMIT 1").get(),
       '有未完成的执行，请在原工作站检查任务。');
